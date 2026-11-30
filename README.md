@@ -1,6 +1,6 @@
 # AI-Plugins
 
-用于存放自用 AI 工具插件的仓库。
+用于存放自用 AI 工具插件的仓库。每个插件在 `plugins/` 下有独立的同级目录，源码、配置和资源放在各自的目录里。
 
 ## Agent 额度看板
 
@@ -11,3 +11,10 @@
 - 精简视图和圆圈显示每个订阅周期最短的一档额度。单击圆圈可恢复看板。
 
 插件运行时读取本机已有的账户配置。MiniMax Code 会在本地预览时生成开发所需的编辑器类型。
+
+## MiniMax Pet · 潮音
+
+[plugins/minimax-pet](plugins/minimax-pet) 是可直接安装到 MiniMax Code 的完整 Mini App。内置「潮音 · MiniMax 老师」的 9 种动作和 16 个注视方向。
+
+- [安装说明](plugins/minimax-pet/README.zh-CN.md)
+- [PNG 图集](plugins/minimax-pet/miniapp/client/pets/octopus-chao-yin/spritesheet.png)和[完整 pet.json](plugins/minimax-pet/miniapp/client/pets/octopus-chao-yin/pet.json)
