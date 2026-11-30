@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "name": "miniapp-f8fea820-cada-44d7-bb35-b722688a455d",
+  "displayName": "Agent 额度看板",
+  "version": "1.2.0",
+  "description": "在 MiniMax Code 界面内展示各客户端账户额度（MiniMax Code、Codex、Claude Code、OpenCode、OpenDesign）与本机用量，并提供桌面悬浮窗。",
+  "author": "User",
+  "icon": "icon.png",
+  "category": "Productivity",
+  "exampleQueries": [
+    "查看各客户端账户的额度剩余情况",
+    "打开客户端额度看板"
+  ],
+  "apps": [],
+  "mcpServers": [
+    "quota.mcp.json"
+  ],
+  "skills": [],
+  "hooks": [
+    "hooks/hooks.json"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "mcpServers": {
+    "agent-quota": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["./quota-server.mjs"],
+      "env": {},
+      "description": "Reads the quota and token usage of every local Agent.",
+      "timeout": 30000
+    }
+  }
+}

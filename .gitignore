@@ -1,0 +1,9 @@
+node_modules/
+.minimax-plugin/types/
+.minimax/
+.codex/
+auth.json
+credentials.json
+widget-settings.json
+.env*
+!.env.example
