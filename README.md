@@ -14,7 +14,7 @@
 
 ## MiniMax Pet · 潮音
 
-[plugins/minimax-pet](plugins/minimax-pet) 是可直接安装到 MiniMax Code 的完整 Mini App。内置「潮音 · MiniMax 老师」的 9 种动作和 16 个注视方向。
+[plugins/minimax-pet](plugins/minimax-pet) 是可直接安装到 MiniMax Code 的完整 Mini App。当前版本 **0.10.1**，内置「潮音 · MiniMax 老师」的 9 种动作和 16 个注视方向。
 
 - [安装说明](plugins/minimax-pet/README.zh-CN.md)
 - [PNG 图集](plugins/minimax-pet/miniapp/client/pets/octopus-chao-yin/spritesheet.png)和[完整 pet.json](plugins/minimax-pet/miniapp/client/pets/octopus-chao-yin/pet.json)
