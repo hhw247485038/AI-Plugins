@@ -9,6 +9,9 @@ type ClientWindow = {
   label: string;
   remainingPercent: number;
   resetsInSeconds: number;
+  durationSeconds: number;
+  unlimited: boolean;
+  unknown: boolean;
 };
 
 type Client = {
@@ -115,6 +118,9 @@ function parseClients(payload: string): ClientSnapshot | undefined {
         label: textOf(item?.label),
         remainingPercent: numberOf(item?.remainingPercent),
         resetsInSeconds: numberOf(item?.resetsInSeconds),
+        durationSeconds: numberOf(item?.durationSeconds),
+        unlimited: item?.unlimited === true,
+        unknown: item?.unknown === true,
       })),
     })),
   };
@@ -148,13 +154,38 @@ function parseQuota(payload: string): QuotaSnapshot | undefined {
   };
 }
 
-/** The window with the least left: the number worth watching. */
-function headline(client: Client): ClientWindow | undefined {
-  let lowest: ClientWindow | undefined;
-  for (const item of client.windows) {
-    if (!lowest || item.remainingPercent < lowest.remainingPercent) lowest = item;
+/**
+ * How long a window lasts. This is the same rule the desktop status bar uses:
+ * the shortest limit wins, and a window without a reported limit never beats
+ * one that has it.
+ */
+function windowKey(item: ClientWindow): number[] {
+  return item.durationSeconds > 0 ? [0, item.durationSeconds] : [1, 0];
+}
+
+function compareKeys(left: number[], right: number[]): number {
+  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
+    const diff = (left[index] ?? 0) - (right[index] ?? 0);
+    if (diff !== 0) return diff;
   }
-  return lowest;
+  return 0;
+}
+
+/**
+ * The shortest limit the client has: that window is the one that refreshes
+ * first, so its remaining share is the number worth watching.
+ */
+function headline(client: Client): ClientWindow | undefined {
+  let best: ClientWindow | undefined;
+  let bestKey: number[] = [];
+  for (const item of client.windows) {
+    const key = windowKey(item);
+    if (!best || compareKeys(key, bestKey) < 0) {
+      best = item;
+      bestKey = key;
+    }
+  }
+  return best;
 }
 
 /** One tag per client: its remaining share, or why it has none. */
@@ -162,6 +193,8 @@ function clientTag(client: Client): RenderTree {
   if (client.status === 'ok') {
     const top = headline(client);
     if (top) {
+      if (top.unlimited) return Tag({ label: `${client.name} 不限` });
+      if (top.unknown) return Tag({ label: `${client.name} 未知` });
       return Tag({
         label: `${client.name} ${Math.round(top.remainingPercent)}%`,
         tone: percentTone(top.remainingPercent),
@@ -344,7 +377,7 @@ export const register: Register = (on) => {
               key: 'quota-open',
               label: '额度明细',
               icon: 'list',
-              onPress: () => ctx.ui.open({ id: 'agent-quota', title: 'Agent 额度', focus: true }),
+              onPress: () => ctx.ui.open({ id: 'agent-quota', title: '额度明细', focus: true }),
             }),
           ],
         }),

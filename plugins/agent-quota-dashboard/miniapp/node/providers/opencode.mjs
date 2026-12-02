@@ -1,10 +1,4 @@
-// OpenCode: the Go subscription allowance the account has left.
-//
-// OpenCode has no subscription of its own; the quota lives with the OpenCode
-// Go plan, which the account's Console API key reaches:
-//   GET https://opencode.ai/inference/go/v1/usage
-// The answer carries one meter per limit: rolling (5 hours), weekly and
-// monthly, each with the share already used and the reset time.
+// The OpenCode Go usage endpoint reports allowance windows without the account tier.
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -14,7 +8,6 @@ import { clampPercent, providerShell, secondsUntil } from '../provider-cli.mjs';
 import { credentialText, readCredentials } from './credentials.mjs';
 
 const USAGE_URL = 'https://opencode.ai/inference/go/v1/usage';
-const MODELS_URL = 'https://opencode.ai/console/api/v1/models';
 const TIMEOUT_MS = 12_000;
 
 /**
@@ -56,6 +49,7 @@ async function fetchJson(url, key) {
   try {
     const response = await fetch(url, {
       headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+      redirect: 'error',
       signal: controller.signal,
     });
     const text = await response.text();
@@ -73,17 +67,6 @@ async function fetchJson(url, key) {
   }
 }
 
-/** The Go plan the account is on, read from the model catalog. */
-async function readPlan(key) {
-  const result = await fetchJson(MODELS_URL, key);
-  if (!result.ok || !result.body || typeof result.body !== 'object') return '';
-  const providers = result.body;
-  if (providers['opencode-go']) return 'Go';
-  if (providers.opencode) return 'Console';
-  return '';
-}
-
-/** The OpenCode account: the Go allowance the account has left. */
 export async function readOpenCode() {
   const provider = providerShell('opencode', 'OpenCode', 'opencode.ai · inference/go/v1/usage');
 
@@ -95,14 +78,14 @@ export async function readOpenCode() {
   }
 
   const result = await fetchJson(USAGE_URL, key);
-  if (result.status === 401 || result.status === 403) {
+  if (result.status === 401) {
     provider.status = 'signed-out';
     provider.note = 'OpenCode API Key 无效或已过期';
     return provider;
   }
-  if (result.status === 404) {
+  if (result.status === 403 || result.status === 404) {
     provider.status = 'auth-only';
-    provider.note = '该账户未开通 OpenCode Go，暂无额度窗口';
+    provider.note = '该凭据暂无可查询的 OpenCode Go 系列额度';
     return provider;
   }
   if (!result.ok) {
@@ -140,7 +123,6 @@ export async function readOpenCode() {
   }
 
   provider.status = provider.windows.length ? 'ok' : 'auth-only';
-  provider.plan = await readPlan(key);
   if (!provider.windows.length) {
     provider.note = 'OpenCode 未返回可用的额度窗口';
   }

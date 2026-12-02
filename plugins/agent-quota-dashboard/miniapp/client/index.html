@@ -1043,7 +1043,7 @@
         var orbClipCount;
         var orbClipWrite = Promise.resolve();
         var ignoreOrbClick = false;
-        var nativeOrbPositionChanged = false;
+        var nativePositionChanged = false;
         var refreshOrbsAfterDrag = false;
         var widgetPalette = 'dark';
         var widgetLayoutApplied = null;
@@ -1623,12 +1623,7 @@
           }
         }
 
-        /**
-         * Move the window with the pointer.
-         *
-         * Use screen coordinates because the viewport origin moves with the window.
-         * A native drag region would also move the window on backends that support it.
-         */
+        /** Screen coordinates stay stable while the viewport moves. */
         function startDrag(event) {
           if (!windowHandle || mode !== 'window' || !windowPos || dragState || els.widgetDock.disabled) return;
           if (event.button !== 0 || event.isPrimary === false) return;
@@ -1673,95 +1668,92 @@
 
         function moveDrag(event) {
           var gesture = dragState;
-          if (!gesture || gesture.finished || gesture.nativeMove === 'active' || event.pointerId !== gesture.pointerId) return;
+          if (!gesture || gesture.finished || gesture.moving || event.pointerId !== gesture.pointerId) return;
           var dx = event.screenX - gesture.pointerX;
           var dy = event.screenY - gesture.pointerY;
           if (gesture.requested === gesture.origin && Math.abs(dx) < 3 && Math.abs(dy) < 3) return;
-          if (gesture.orb) {
-            ignoreOrbClick = true;
-            els.widget.dataset.orbDragging = 'true';
+          if (!gesture.resizing) {
+            gesture.moving = true;
+            if (gesture.orb) {
+              ignoreOrbClick = true;
+              els.widget.dataset.orbDragging = 'true';
+            }
+            void startNativeMove(gesture, dx, dy);
+            return;
           }
-          var bounds = gesture.resizing
-            ? { ...gesture.origin, ...clampWidgetSize(gesture.origin.width + dx, gesture.origin.height + dy) }
-            : { ...gesture.origin, x: Math.round(gesture.origin.x + dx), y: Math.round(gesture.origin.y + dy) };
+          var bounds = { ...gesture.origin, ...clampWidgetSize(gesture.origin.width + dx, gesture.origin.height + dy) };
           var previous = gesture.requested;
-          if (bounds.x === previous.x && bounds.y === previous.y &&
-              bounds.width === previous.width && bounds.height === previous.height) return;
+          if (bounds.width === previous.width && bounds.height === previous.height) return;
           gesture.requested = bounds;
           gesture.pending = bounds;
-          if (gesture.orb && event.pointerType === 'mouse' && !gesture.nativeMove && orbClipCount > 0) {
-            startNativeOrbMove(gesture, dx, dy);
-          } else if (gesture.nativeMove !== 'pending') {
-            scheduleDrag(gesture);
-          }
+          scheduleResize(gesture);
         }
 
-        async function startNativeOrbMove(gesture, dx, dy) {
-          gesture.nativeMove = 'pending';
-          var started = false;
+        async function requestNativeMove(payload) {
           try {
             var response = await fetch('/api/widget-settings/move', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({
-                dx: Math.max(-512, Math.min(512, Math.round(dx))),
-                dy: Math.max(-512, Math.min(512, Math.round(dy))),
-              }),
+              body: JSON.stringify(payload),
+              keepalive: payload.action === 'stop',
             });
-            started = response.ok && (await response.json()).started === true;
+            return response.ok && (await response.json()).started === true;
           } catch {
-            // Use the window API if the native helper is unavailable.
-          }
-          if (dragState !== gesture) return;
-          gesture.nativeMove = started ? 'active' : 'fallback';
-          if (started) {
-            nativeOrbPositionChanged = true;
-            gesture.pending = null;
-            if (gesture.finished) finishDrag(gesture);
-          } else {
-            scheduleDrag(gesture);
+            return false;
           }
         }
 
-        function scheduleDrag(gesture) {
+        async function startNativeMove(gesture, dx, dy) {
+          var limit = function (offset) { return Math.max(-512, Math.min(512, Math.round(offset))); };
+          var started = await requestNativeMove({ dx: limit(dx), dy: limit(dy) });
+          if (started) {
+            nativePositionChanged = true;
+            if (gesture.finished) void refreshNativePosition();
+          } else if (dragState === gesture) {
+            els.widgetFoot.textContent = '窗口移动失败，请再试一次。';
+          }
+        }
+
+        function scheduleResize(gesture) {
           if (gesture.scheduled) return;
           gesture.scheduled = true;
-          window.requestAnimationFrame(function () { void flushDrag(gesture); });
+          window.requestAnimationFrame(function () { void flushResize(gesture); });
         }
 
-        async function flushDrag(gesture) {
+        async function flushResize(gesture) {
           var bounds = gesture.pending;
           gesture.pending = null;
           try {
             if (bounds && mode === 'window') {
-              // Reuse the chosen content size on every move to avoid DPI rounding drift.
               var patch = gesture.applied ? bounds : { ...bounds, resizable: true };
               var state = await queueWindowWrite(function () { return windowHandle.update(patch); });
               rememberAppliedBounds(state, bounds);
               gesture.applied = bounds;
             }
           } catch {
-            if (gesture.resizing) els.widgetFoot.textContent = '窗口尺寸调整失败。';
+            els.widgetFoot.textContent = '窗口尺寸调整失败。';
           }
           gesture.scheduled = false;
           if (gesture.pending) {
-            scheduleDrag(gesture);
+            scheduleResize(gesture);
           } else if (gesture.finished) {
             finishDrag(gesture);
             if (!gesture.applied || mode !== 'window') return;
             void queueWindowWrite(function () { return windowHandle.update({ resizable: false }); })
               .catch(function () {});
-            if (gesture.resizing) {
-              recordWidgetSize(gesture.layout, clampWidgetSize(gesture.applied.width, gesture.applied.height));
-            }
+            recordWidgetSize(gesture.layout, clampWidgetSize(gesture.applied.width, gesture.applied.height));
           }
         }
 
         function endDrag(event) {
           if (!dragState || dragState.finished || event.pointerId !== dragState.pointerId) return;
           dragState.finished = true;
-          if (dragState.scheduled || dragState.nativeMove === 'pending') return;
-          if (dragState.applied) scheduleDrag(dragState);
+          if (dragState.moving) {
+            if (event.type === 'pointercancel' || event.type === 'lostpointercapture') void requestNativeMove({ action: 'stop' });
+            void refreshNativePosition();
+          }
+          if (dragState.scheduled) return;
+          if (dragState.applied) scheduleResize(dragState);
           else finishDrag(dragState);
         }
 
@@ -1787,11 +1779,12 @@
           if (previous !== mode) {
             widgetLayoutApplied = null;
             if (floating) {
+              void requestNativeMove({ action: 'warm' });
               updateWidgetDensity();
               adjustWidgetSize();
             } else {
               orbClipCount = undefined;
-              nativeOrbPositionChanged = false;
+              nativePositionChanged = false;
               if (panelQuota) renderPanelQuota(panelQuota);
             }
             renderVisibleProviders();
@@ -1896,6 +1889,13 @@
           else if (Number.isFinite(bounds.x) && Number.isFinite(bounds.y)) {
             windowPos = { x: bounds.x, y: bounds.y };
           }
+        }
+
+        async function refreshNativePosition() {
+          if (!nativePositionChanged || mode !== 'window') return;
+          try { rememberWindow(await windowHandle.getState()); }
+          catch { return; }
+          nativePositionChanged = false;
         }
 
         function applyWindowSize(bounds, onApplied) {
@@ -2058,10 +2058,7 @@
           els.widgetDock.disabled = true;
           els.widgetOrbs.inert = true;
           try {
-            if (restoring && nativeOrbPositionChanged) {
-              rememberWindow(await windowHandle.getState());
-              nativeOrbPositionChanged = false;
-            }
+            await refreshNativePosition();
             var area = widgetWorkArea();
             if (!area || !windowPos) throw new Error('window_position_unavailable');
             var bounds = restoring ? fitWidgetToWorkArea(widgetSizes[widgetLayout()], windowPos, area) : dockBounds(area);

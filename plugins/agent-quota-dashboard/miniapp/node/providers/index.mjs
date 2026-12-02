@@ -47,10 +47,29 @@ async function readWithRetry(entry) {
 }
 
 /**
+ * The windows of one client, shortest limit first. The order is part of the
+ * contract: the first window is the one that refreshes soonest, so every
+ * surface that shows one window per client picks the same one.
+ */
+function orderWindows(provider) {
+  return {
+    ...provider,
+    windows: [...(provider.windows ?? [])].sort((left, right) => {
+      const leftLimit = Number(left?.durationSeconds ?? 0);
+      const rightLimit = Number(right?.durationSeconds ?? 0);
+      if (leftLimit > 0 && rightLimit > 0) return leftLimit - rightLimit;
+      if (leftLimit > 0) return -1;
+      if (rightLimit > 0) return 1;
+      return 0;
+    }),
+  };
+}
+
+/**
  * Every client's account quota. One failing client never hides the others:
  * its own card says what went wrong while the rest still report.
  */
 export async function readProviderQuotas() {
   const providers = await Promise.all(PROVIDERS.map(readWithRetry));
-  return { generatedAt: new Date().toISOString(), providers };
+  return { generatedAt: new Date().toISOString(), providers: providers.map(orderWindows) };
 }

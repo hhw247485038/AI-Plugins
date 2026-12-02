@@ -217,6 +217,11 @@ export function createWidgetSettings({ dataDir, pluginRoot }) {
         if (!input) return;
         if (request.method === 'POST') {
           if (new URL(request.url ?? '/', 'http://miniapp.local').pathname === MOVE) {
+            const action = input.value?.action;
+            if (action === 'warm' || action === 'stop') {
+              json(response, 200, { started: await clipper?.send(action) === true });
+              return;
+            }
             const { dx, dy } = input.value ?? {};
             if (![dx, dy].every((offset) => Number.isInteger(offset) && Math.abs(offset) <= 512)) {
               json(response, 400, { error: 'invalid_badge_move' });

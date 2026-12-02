@@ -8,6 +8,7 @@ using System.Threading;
 
 public static class QuotaBadgeRegion {
     private static int moving;
+    private static int cancellation;
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)]
@@ -35,8 +36,6 @@ public static class QuotaBadgeRegion {
     private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll")]
     private static extern int GetSystemMetrics(int index);
-    [DllImport("user32.dll")]
-    private static extern int GetWindowRgnBox(IntPtr window, out Rect rectangle);
     [DllImport("user32.dll")]
     private static extern bool SetWindowPos(IntPtr window, IntPtr order, int x, int y, int w, int h, uint flags);
     [DllImport("winmm.dll")]
@@ -73,18 +72,21 @@ public static class QuotaBadgeRegion {
         IntPtr window = FindQuotaWindow();
         int primary = GetSystemMetrics(23) != 0 ? 2 : 1; // SM_SWAPBUTTON
         if (GetAsyncKeyState(primary) >= 0) return false;
-        Rect frame, region;
+        Rect frame;
         Point cursor;
         IntPtr oldDpi = SetThreadDpiAwarenessContext(new IntPtr(-4));
         try {
-            if (GetWindowRgnBox(window, out region) == 0 ||
-                !GetWindowRect(window, out frame) || !GetCursorPos(out cursor)) return false;
+            if (!GetWindowRect(window, out frame) || !GetCursorPos(out cursor)) return false;
         } finally {
             if (oldDpi != IntPtr.Zero) SetThreadDpiAwarenessContext(oldDpi);
         }
-        if (Interlocked.CompareExchange(ref moving, 1, 0) != 0) return false;
-
         double scale = GetDpiForWindow(window) / 96.0;
+        int pressX = cursor.X - (int)Math.Round(dx * scale);
+        int pressY = cursor.Y - (int)Math.Round(dy * scale);
+        if (scale <= 0 || pressX < frame.Left || pressX >= frame.Right || pressY < frame.Top || pressY >= frame.Bottom)
+            return false;
+        if (Interlocked.CompareExchange(ref moving, 1, 0) != 0) return false;
+        int ticket = Volatile.Read(ref cancellation);
         int offsetX = frame.Left - cursor.X + (int)Math.Round(dx * scale);
         int offsetY = frame.Top - cursor.Y + (int)Math.Round(dy * scale);
         Thread thread = new Thread(delegate() {
@@ -95,7 +97,8 @@ public static class QuotaBadgeRegion {
             bool highResolution = timeBeginPeriod(1) == 0;
             try {
                 Point current;
-                while (GetAsyncKeyState(primary) < 0 && IsWindowVisible(window) && GetCursorPos(out current)) {
+                while (ticket == Volatile.Read(ref cancellation) && GetAsyncKeyState(primary) < 0 &&
+                    IsWindowVisible(window) && GetCursorPos(out current)) {
                     int x = current.X + offsetX;
                     int y = current.Y + offsetY;
                     if (x != lastX || y != lastY) {
@@ -113,6 +116,10 @@ public static class QuotaBadgeRegion {
         thread.IsBackground = true;
         thread.Start();
         return true;
+    }
+
+    public static void StopMove() {
+        Interlocked.Increment(ref cancellation);
     }
 
     public static void Apply(int badgeCount) {
@@ -166,7 +173,12 @@ public static class QuotaBadgeRegion {
 
 while ($null -ne ($line = [Console]::ReadLine())) {
     try {
-        if ($line -match '^move (-?\d+) (-?\d+)$') {
+        if ($line -eq 'warm') {
+            [Console]::WriteLine('ok')
+        } elseif ($line -eq 'stop') {
+            [QuotaBadgeRegion]::StopMove()
+            [Console]::WriteLine('ok')
+        } elseif ($line -match '^move (-?\d+) (-?\d+)$') {
             $started = [QuotaBadgeRegion]::StartMove([int]$Matches[1], [int]$Matches[2])
             [Console]::WriteLine($(if ($started) {'ok'} else {'ignored'}))
         } else {

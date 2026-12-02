@@ -3,9 +3,7 @@
 // OpenDesign keeps billing and inference credentials apart. The billing
 // control plane (amr-api.open-design.ai) accepts only the controlKey that
 // 'vela login' or the OpenDesign desktop app writes to ~/.amr/config.json;
-// the runtime key (sk-amr-...) is rejected with HTTP 401, which is what the
-// vendor documents. Both are therefore tried, and the outcome is reported
-// exactly as it comes back.
+// an inference key cannot read subscription quota.
 
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -40,12 +38,12 @@ function profileName() {
 function readLogin() {
   const fromEnv = (process.env.OPEN_DESIGN_CONTROL_KEY ?? '').trim();
   if (fromEnv) {
-    return { ok: true, controlKey: fromEnv, apiUrl: DEFAULT_API_URL, origin: '环境变量' };
+    return { ok: true, controlKey: fromEnv };
   }
 
   const stored = credentialText(readCredentials(), 'opendesign');
   if (stored) {
-    return { ok: true, controlKey: stored, apiUrl: DEFAULT_API_URL, origin: '本地凭据文件' };
+    return { ok: true, controlKey: stored };
   }
 
   const path = configPath();
@@ -65,7 +63,7 @@ function readLogin() {
   let name = profileName();
   if (!names.includes(name)) {
     if (names.length !== 1) {
-      return { ok: false, reason: `OpenDesign 配置里没有「${name}」档案`, path };
+      return { ok: false, reason: 'OpenDesign 配置里没有选定的档案' };
     }
     name = names[0];
   }
@@ -78,7 +76,10 @@ function readLogin() {
     (typeof record?.apiUrl === 'string' && record.apiUrl.trim()) ||
     (process.env.VELA_API_URL ?? '').trim() ||
     DEFAULT_API_URL;
-  return { ok: true, controlKey, apiUrl, origin: path };
+  if (apiUrl.replace(/\/+$/, '') !== DEFAULT_API_URL) {
+    return { ok: false, reason: 'OpenDesign 额度查询需要官方控制台地址' };
+  }
+  return { ok: true, controlKey };
 }
 
 /** One read-only request against the control plane. Never throws. */
@@ -88,6 +89,7 @@ async function fetchJson(url, controlKey) {
   try {
     const response = await fetch(url, {
       headers: { authorization: `Bearer ${controlKey}`, accept: 'application/json' },
+      redirect: 'error',
       signal: controller.signal,
     });
     const text = await response.text();
@@ -157,12 +159,11 @@ export async function readOpenDesign() {
   const login = readLogin();
   if (!login.ok) {
     provider.status = 'signed-out';
-    provider.note = `${login.reason}（${login.path}）`;
+    provider.note = login.reason;
     return provider;
   }
 
-  const apiUrl = login.apiUrl.replace(/\/+$/, '');
-  const workspaces = await fetchJson(`${apiUrl}/api/v1/workspaces`, login.controlKey);
+  const workspaces = await fetchJson(`${DEFAULT_API_URL}/api/v1/workspaces`, login.controlKey);
   if (!workspaces.ok) {
     provider.status = workspaces.status === 401 || workspaces.status === 403 ? 'signed-out' : 'error';
     provider.note =
@@ -179,7 +180,7 @@ export async function readOpenDesign() {
     return provider;
   }
 
-  const preflightUrl = `${apiUrl}/api/v1/workspaces/${encodeURIComponent(workspace.id)}/billing/preflight`;
+  const preflightUrl = `${DEFAULT_API_URL}/api/v1/workspaces/${encodeURIComponent(workspace.id)}/billing/preflight`;
   const preflight = await fetchJson(preflightUrl, login.controlKey);
   if (!preflight.ok) {
     provider.status = preflight.status === 401 || preflight.status === 403 ? 'signed-out' : 'error';
