@@ -2,7 +2,7 @@
 
 import { codexQuery, findCli, providerShell } from '../provider-cli.mjs';
 
-const TIMEOUT_MS = 15_000;
+const TIMEOUT_MS = 6_000;
 
 /** One window of a Codex rate limit bucket, read from the account's own numbers. */
 function windowFrom(raw, id, label) {
@@ -44,20 +44,28 @@ export async function readCodex() {
   const answer = await codexQuery(spec, ['account/read', 'account/rateLimits/read'], TIMEOUT_MS);
   if (!answer.ok) {
     provider.status = 'error';
-    provider.note = '读取 Codex 额度失败（CLI 未运行或未登录）';
+    provider.note = answer.error === 'codex-timeout'
+      ? 'Codex 额度读取超时'
+      : '无法读取 Codex CLI 额度，请检查登录和网络';
     return provider;
   }
 
   const account = answer.answers['account/read'];
   const limits = answer.answers['account/rateLimits/read'];
   provider.plan = account?.account?.planType ?? limits?.rateLimits?.planType ?? '';
-  if (!account?.account && !limits) {
+  if (account?.account === null && !limits) {
     provider.status = 'signed-out';
     provider.note = 'Codex CLI 未登录';
     return provider;
   }
 
-  const buckets = limits?.rateLimitsByLimitId ?? {};
+  if (!limits) {
+    provider.status = 'error';
+    provider.note = 'Codex 未返回额度，请检查网络后重试';
+    return provider;
+  }
+
+  const buckets = limits.rateLimitsByLimitId ?? {};
   const ids = Object.keys(buckets);
   for (const limitId of ids.length ? ids : ['codex']) {
     const bucket = buckets[limitId] ?? limits?.rateLimits;

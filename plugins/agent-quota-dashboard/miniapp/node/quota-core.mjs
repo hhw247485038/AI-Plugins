@@ -428,7 +428,9 @@ function projectModelQuota(item) {
 export async function readQuotaSnapshot(options = {}) {
   const dataDir = options.dataDir ?? runtimeDataDir();
   const days = options.days ?? 30;
-  const planPending = readPlanQuota(dataDir);
+  const planPending = options.includePlan === false
+    ? { status: 'unavailable', reason: 'provider-disabled', models: [] }
+    : readPlanQuota(dataDir);
   const agents = readAgents(dataDir);
   const usage = readAgentUsage(dataDir, days);
   const plan = await planPending;

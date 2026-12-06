@@ -1,75 +1,122 @@
-// The registry of coding-agent clients this board reports on.
-//
-// Each adapter reads one client through that client's own official interface
-// and returns the same shape, so a new client is one file plus one entry here.
+// Shared reader for the dashboard and the conversation status bar.
 
-import { setTimeout as delay } from 'node:timers/promises';
+import { providerShell } from '../provider-cli.mjs';
+import { readClaudeCode } from './claude-code.mjs';
+import { readGemini } from './gemini.mjs';
+import { readKimi } from './kimi.mjs';
+import { readZhipu } from './zhipu.mjs';
 import { readCodex } from './codex.mjs';
+import { readCustomProvider } from './custom.mjs';
 import { readMiniMaxCode } from './minimax-code.mjs';
 import { readOpenCode } from './opencode.mjs';
 import { readOpenDesign } from './opendesign.mjs';
 
-/** Every client the board knows, in the order they are shown. */
 export const PROVIDERS = [
-  { id: 'minimax-code', name: 'MiniMax Code', read: readMiniMaxCode },
+  { id: 'minimax-code', name: 'MiniMax', read: readMiniMaxCode },
   { id: 'codex', name: 'Codex', read: readCodex },
   { id: 'opencode', name: 'OpenCode', read: readOpenCode },
   { id: 'open-design', name: 'OpenDesign', read: readOpenDesign },
+  { id: 'zhipu', name: '智谱 GLM Coding Plan', read: readZhipu, selectedByDefault: false },
+  { id: 'kimi', name: 'Kimi Code', read: readKimi, selectedByDefault: false },
+  { id: 'gemini', name: 'Gemini（Antigravity）', read: readGemini, selectedByDefault: false },
+  { id: 'claude-code', name: 'Claude Code', read: readClaudeCode, selectedByDefault: false },
 ];
 
-const RETRY_DELAYS_MS = [450, 1_250];
+export const PROVIDER_TIMEOUT_MS = 11_000;
 
-async function readOnce(entry) {
+function failed(entry, note) {
+  return { ...providerShell(entry.id, entry.name, ''), note };
+}
+
+async function readBounded(entry, timeoutMs) {
+  const controller = new AbortController();
+  let timer;
   try {
-    return await entry.read();
-  } catch (error) {
-    return {
-      id: entry.id,
-      name: entry.name,
-      status: 'error',
-      plan: '',
-      note: error instanceof Error ? error.message : String(error),
-      source: '',
-      windows: [],
-      updatedAt: new Date().toISOString(),
-    };
+    return await Promise.race([
+      new Promise((resolve) => {
+        timer = setTimeout(() => {
+          resolve(failed(entry, '读取超时，稍后可单独重试'));
+          controller.abort();
+        }, timeoutMs);
+      }),
+      Promise.resolve().then(() => entry.read(controller.signal)),
+    ]);
+  } catch {
+    return failed(entry, '额度暂时不可用');
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-async function readWithRetry(entry) {
-  let result = await readOnce(entry);
-  for (const backoff of RETRY_DELAYS_MS) {
-    if (result.status !== 'error') break;
-    await delay(backoff);
-    result = await readOnce(entry);
-  }
-  return result;
+function orderWindows(windows) {
+  const duration = (item) => item.durationSeconds > 0 ? item.durationSeconds : Infinity;
+  return [...(windows ?? [])].sort((left, right) => duration(left) - duration(right));
 }
 
-/**
- * The windows of one client, shortest limit first. The order is part of the
- * contract: the first window is the one that refreshes soonest, so every
- * surface that shows one window per client picks the same one.
- */
-function orderWindows(provider) {
-  return {
-    ...provider,
-    windows: [...(provider.windows ?? [])].sort((left, right) => {
-      const leftLimit = Number(left?.durationSeconds ?? 0);
-      const rightLimit = Number(right?.durationSeconds ?? 0);
-      if (leftLimit > 0 && rightLimit > 0) return leftLimit - rightLimit;
-      if (leftLimit > 0) return -1;
-      if (rightLimit > 0) return 1;
-      return 0;
-    }),
+export function createProviderReader({
+  entries = PROVIDERS,
+  readSettings = async () => ({ builtins: [], custom: [] }),
+  timeoutMs = PROVIDER_TIMEOUT_MS,
+  ttlMs = 55_000,
+} = {}) {
+  let current;
+  let revision = 0;
+
+  function start(settings, key) {
+    const builtins = new Map(settings.builtins.map((row) => [row.id, row]));
+    const configured = [
+      ...entries.map((entry) => ({ ...entry, ...builtins.get(entry.id) })),
+      ...settings.custom.map((entry) => ({ ...entry, read: (signal) => readCustomProvider(entry, signal) })),
+    ].filter((entry) => (entry.selected ?? entry.selectedByDefault ?? true) && entry.enabled !== false);
+    const byId = new Map(configured.map((entry) => [entry.id, entry]));
+    const order = [...new Set([...(settings.order ?? []), ...byId.keys()])];
+    const ordered = order.flatMap((id) => byId.has(id) ? [byId.get(id)] : []);
+    const records = new Map(ordered.map((entry) => {
+      const source = JSON.stringify([entry.url, entry.valuePath, entry.valueType, entry.resetPath, entry.label, entry.tokenEnv]);
+      const previous = current?.records.get(entry.id);
+      const result = previous?.source === source && previous.result
+        ? { ...previous.result, name: entry.name, showInBar: entry.showInBar !== false }
+        : undefined;
+      return [entry.id, { source, result }];
+    }));
+    const startedAt = Date.now();
+    const request = { key, records, startedAt, at: startedAt, pending: ordered.length, revision: ++revision };
+    let notify;
+
+    function changed() {
+      request.changed = new Promise((resolve) => { notify = resolve; });
+    }
+    changed();
+    request.snapshot = () => ({
+      revision: request.revision,
+      pending: request.pending,
+      generatedAt: new Date(request.at).toISOString(),
+      providers: Array.from(records.values(), (record) => record.result).filter(Boolean),
+    });
+    request.done = Promise.all(ordered.map(async (entry) => {
+      const result = await readBounded(entry, timeoutMs);
+      records.get(entry.id).result = {
+        ...result, id: entry.id, name: entry.name,
+        showInBar: entry.showInBar !== false, windows: orderWindows(result.windows),
+      };
+      request.pending--;
+      request.revision = ++revision;
+      request.at = Date.now();
+      notify();
+      if (request.pending) changed();
+    }));
+    return request;
+  }
+
+  return async function read({ refresh = false, partial = false, after } = {}) {
+    const settings = await readSettings();
+    const key = JSON.stringify(settings);
+    if (current?.key !== key || (!current.pending && (refresh || (after === undefined && Date.now() - current.startedAt >= ttlMs)))) {
+      current = start(settings, key);
+    }
+    const request = current;
+    if (!partial) await request.done;
+    else if (request.pending && after === request.revision) await request.changed;
+    return request.snapshot();
   };
-}
-
-/**
- * Every client's account quota. One failing client never hides the others:
- * its own card says what went wrong while the rest still report.
- */
-export async function readProviderQuotas() {
-  const providers = await Promise.all(PROVIDERS.map(readWithRetry));
-  return { generatedAt: new Date().toISOString(), providers: providers.map(orderWindows) };
 }

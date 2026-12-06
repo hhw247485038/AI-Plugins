@@ -10,7 +10,9 @@ import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 
-import { readProviderQuotas } from './provider-quota.mjs';
+import { createProviderActions } from './provider-actions.mjs';
+import { PROVIDERS, createProviderReader } from './provider-quota.mjs';
+import { createProviderSettings, providerSettingsPath, serveProviderSettings } from './provider-settings.mjs';
 import { readQuotaSnapshot } from './quota-core.mjs';
 import { createWidgetSettings } from './widget-settings.mjs';
 
@@ -19,17 +21,8 @@ import { createWidgetSettings } from './widget-settings.mjs';
 
 /** A snapshot is reused briefly so a page reload does not re-hit the account API. */
 const SNAPSHOT_TTL_MS = 15_000;
-let cached = undefined;
-let refreshingSnapshot = undefined;
-
-/**
- * The client quotas are read from local CLIs, so they are cached for close to a
- * minute: the page refreshes every minute and several conversations share this
- * one process.
- */
-const PROVIDER_TTL_MS = 55_000;
-let cachedProviders = undefined;
-let refreshingProviders = undefined;
+const snapshotCache = new Map();
+const snapshotReads = new Map();
 
 /**
  * @param {MiniAppContext} context
@@ -38,6 +31,9 @@ let refreshingProviders = undefined;
 export async function start(context) {
   const clientEntry = await readFile(join(context.pluginRoot, 'miniapp/client/index.html'));
   const widgetSettings = createWidgetSettings(context);
+  const settings = createProviderSettings(context.dataDir, PROVIDERS);
+  const readProviders = createProviderReader({ readSettings: settings.read });
+  const runProviderAction = createProviderActions(context);
   const server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://miniapp.local');
 
@@ -51,12 +47,27 @@ export async function start(context) {
     }
 
     if (request.method === 'GET' && url.pathname === '/api/quota') {
-      void serveQuota(response);
+      void serveQuota(response, settings);
       return;
     }
 
     if (request.method === 'GET' && url.pathname === '/api/providers') {
-      void serveProviders(response);
+      const query = url.searchParams;
+      void serveProviders(response, readProviders, {
+        refresh: query.get('refresh') === '1', partial: query.get('partial') === '1',
+        after: query.has('after') ? Number(query.get('after')) : undefined,
+      });
+      return;
+    }
+
+    if (url.pathname === providerSettingsPath && ['GET', 'PUT'].includes(request.method ?? '')) {
+      void serveProviderSettings(settings, request, response);
+      return;
+    }
+
+    const action = /^\/api\/provider-actions\/([a-z-]+)\/([a-z-]+)$/.exec(url.pathname);
+    if (request.method === 'POST' && action) {
+      void serveProviderAction(request, response, runProviderAction, action[1], action[2]);
       return;
     }
 
@@ -88,12 +99,33 @@ export async function start(context) {
   return { dispose };
 }
 
+async function serveProviderAction(request, response, run, id, action) {
+  request.resume();
+  function reply(status, body) {
+    response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    response.end(JSON.stringify(body));
+  }
+  if (request.headers['sec-fetch-site'] === 'cross-site' || request.headers['x-mcode-quota-action'] !== '1') {
+    reply(403, { error: '此操作需要从额度看板发起。' });
+    return;
+  }
+  try {
+    const result = await run(id, action);
+    reply(result ? 200 : 404, result ?? { error: '未找到该操作。' });
+  } catch {
+    reply(502, { error: '无法启动此供应商操作，请检查官方客户端和网络。' });
+  }
+}
+
 /**
  * @param {import('node:http').ServerResponse} response
  */
-async function serveQuota(response) {
+async function serveQuota(response, settings) {
   try {
-    const snapshot = await currentSnapshot();
+    const { builtins } = await settings.read();
+    const miniMax = builtins.find((entry) => entry.id === 'minimax-code');
+    const includePlan = miniMax?.selected !== false && miniMax?.enabled !== false;
+    const snapshot = await currentSnapshot(includePlan);
     response.writeHead(200, {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
@@ -113,9 +145,9 @@ async function serveQuota(response) {
 /**
  * @param {import('node:http').ServerResponse} response
  */
-async function serveProviders(response) {
+async function serveProviders(response, readProviders, options) {
   try {
-    const snapshot = await currentProviders();
+    const snapshot = await readProviders(options);
     response.writeHead(200, {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
@@ -133,35 +165,21 @@ async function serveProviders(response) {
 }
 
 /**
- * @returns {Promise<Awaited<ReturnType<typeof readProviderQuotas>>>}
- */
-async function currentProviders() {
-  const now = Date.now();
-  if (cachedProviders && now - cachedProviders.at < PROVIDER_TTL_MS) {
-    return cachedProviders.value;
-  }
-  refreshingProviders ??= readProviderQuotas()
-    .then((value) => {
-      cachedProviders = { at: Date.now(), value };
-      return value;
-    })
-    .finally(() => { refreshingProviders = undefined; });
-  return refreshingProviders;
-}
-
-/**
  * @returns {Promise<Awaited<ReturnType<typeof readQuotaSnapshot>>>}
  */
-async function currentSnapshot() {
-  const now = Date.now();
-  if (cached && now - cached.at < SNAPSHOT_TTL_MS) return cached.value;
-  refreshingSnapshot ??= readQuotaSnapshot()
-    .then((value) => {
-      cached = { at: Date.now(), value };
-      return value;
-    })
-    .finally(() => { refreshingSnapshot = undefined; });
-  return refreshingSnapshot;
+async function currentSnapshot(includePlan) {
+  const cached = snapshotCache.get(includePlan);
+  if (cached && Date.now() - cached.at < SNAPSHOT_TTL_MS) return cached.value;
+  if (!snapshotReads.has(includePlan)) {
+    const reading = readQuotaSnapshot({ includePlan })
+      .then((value) => {
+        snapshotCache.set(includePlan, { at: Date.now(), value });
+        return value;
+      })
+      .finally(() => snapshotReads.delete(includePlan));
+    snapshotReads.set(includePlan, reading);
+  }
+  return snapshotReads.get(includePlan);
 }
 
 function listen(server, host, port) {

@@ -14,7 +14,7 @@ const CLIENTS = JSON.stringify({
   providers: [
     {
       id: 'minimax-code',
-      name: 'MiniMax Code',
+      name: 'MiniMax',
       status: 'ok',
       plan: 'Max',
       note: '',
@@ -126,7 +126,7 @@ test('the band shows every client quota', async () => {
   });
 
   expect(find(site, { text: '客户端额度' })).toBeDefined();
-  expect(find(site, { label: 'MiniMax Code 42%' })).toBeDefined();
+  expect(find(site, { label: 'MiniMax 42%' })).toBeDefined();
   expect(find(site, { label: 'Codex 96%' })).toBeDefined();
   expect(find(site, { label: 'OpenCode 95%' })).toBeDefined();
   expect(find(site, { label: 'OpenDesign 100%' })).toBeDefined();
@@ -180,10 +180,64 @@ test('the pane lists the clients and the local agents', async () => {
     expect(statusOf(site)).toBe('ready');
   });
 
-  expect(find(site, { text: 'MiniMax Code' })).toBeDefined();
+  expect(find(site, { text: 'MiniMax' })).toBeDefined();
   expect(find(site, { text: 'Codex' })).toBeDefined();
   expect(find(site, { text: '5 小时窗口' })).toBeDefined();
   expect(find(site, { text: 'Mavis' })).toBeDefined();
   expect(find(site, { text: 'Worker' })).toBeDefined();
   expect(find(site, { label: '92%' })).toBeDefined();
+});
+test('the band updates a completed provider while retaining pending results', async () => {
+  let releaseSlow: () => void = () => {};
+  const slow = new Promise<void>((resolve) => { releaseSlow = resolve; });
+  let calls = 0;
+  const initial = JSON.parse(CLIENTS);
+  initial.providers[0].windows[0].remainingPercent = 41;
+  const first = JSON.stringify({ ...initial, revision: 1, pending: 1 });
+  initial.providers[1].windows[0].remainingPercent = 90;
+  const final = JSON.stringify({ ...initial, revision: 2, pending: 0 });
+
+  const site = await mount({
+    register,
+    site: 'above-prompt',
+    mcp: async (_server, tool) => {
+      if (tool !== 'account_quota') return { content: [{ type: 'text', text: QUOTA }] };
+      calls++;
+      if (calls === 3) await slow;
+      return { content: [{ type: 'text', text: calls === 2 ? first : final }] };
+    },
+  });
+
+  await waitFor(() => expect(statusOf(site)).toBe('ready'));
+  const pressing = press(site, { label: '刷新' });
+  try {
+    await waitFor(() => {
+      expect(statusOf(site)).toBe('refreshing');
+      expect(find(site, { label: 'MiniMax 41%' })).toBeDefined();
+      expect(find(site, { label: 'Codex 96%' })).toBeDefined();
+    });
+  } finally {
+    releaseSlow();
+    await pressing;
+  }
+  await waitFor(() => expect(find(site, { label: 'Codex 90%' })).toBeDefined());
+});
+
+test('the band keeps the configured provider order even when a later provider has less quota', async () => {
+  const payload = JSON.parse(CLIENTS);
+  const [minimax, codex, opencode, opendesign] = payload.providers;
+  minimax.windows[0].remainingPercent = 98;
+  codex.windows[0].remainingPercent = 64;
+  payload.providers = [minimax, opendesign, codex, opencode];
+  const site = await mount({
+    register,
+    site: 'above-prompt',
+    mcp: async (_server, tool) => ({
+      content: [{ type: 'text', text: tool === 'account_quota' ? JSON.stringify(payload) : QUOTA }],
+    }),
+  });
+  await waitFor(() => expect(statusOf(site)).toBe('ready'));
+  const tree = JSON.stringify(site.tree());
+  const positions = ['MiniMax 98%', 'OpenDesign 100%', 'Codex 64%', 'OpenCode 95%'].map((name) => tree.indexOf(name));
+  expect(positions.every((index, i) => index >= 0 && (i === 0 || index > positions[i - 1]))).toBe(true);
 });

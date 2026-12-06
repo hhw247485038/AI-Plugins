@@ -24,6 +24,7 @@ export function searchDirs() {
   if (IS_WINDOWS) {
     if (process.env.APPDATA) dirs.push(join(process.env.APPDATA, 'npm'));
     dirs.push(join(home, 'AppData', 'Roaming', 'npm'));
+    dirs.push(join(home, '.local', 'bin'));
   } else {
     dirs.push(join(home, '.local', 'bin'), join(home, '.npm-global', 'bin'), '/usr/local/bin', '/usr/bin');
   }
@@ -61,8 +62,11 @@ const specCache = new Map();
 
 export function specsFor(name, packageName) {
   const key = name + '|' + packageName;
-  if (!specCache.has(key)) specCache.set(key, launchSpecs(name, packageName));
-  return specCache.get(key);
+  const cached = specCache.get(key);
+  if (cached) return cached;
+  const found = launchSpecs(name, packageName);
+  if (found.length) specCache.set(key, found);
+  return found;
 }
 
 /** The first installed launcher of a CLI, or undefined when it is not installed. */
@@ -72,7 +76,7 @@ export function findCli(name, packageName) {
 }
 
 /** Start one CLI. A batch shim runs through the shell; anything else runs directly. */
-function startProcess(spec, args) {
+export function startProcess(spec, args) {
   if (spec.shell) {
     const line = [spec.file, ...args].map((part) => `"${String(part).replace(/"/g, '\\"')}"`).join(' ');
     return spawn(line, { shell: true, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -140,6 +144,8 @@ export function codexQuery(spec, methods, timeoutMs) {
       } catch {
         // The child is already gone.
       }
+      for (const waiter of pending.values()) waiter(undefined);
+      pending.clear();
       resolve(result);
     };
     const timer = setTimeout(
@@ -173,27 +179,23 @@ export function codexQuery(spec, methods, timeoutMs) {
       stderr += chunk.toString();
     });
     child.on('error', (error) => finish({ ok: false, error: error.message, stdout, stderr }));
-    child.on('close', () => {
-      for (const waiter of pending.values()) waiter(undefined);
-      finish({ ok: false, error: 'codex-closed', stdout, stderr });
-    });
+    child.stdin.on('error', () => finish({ ok: false, error: 'codex-closed', stdout, stderr }));
+    child.on('close', () => finish({ ok: false, error: 'codex-closed', stdout, stderr }));
 
     const request = (method, params) =>
       new Promise((resolveRequest) => {
         const id = nextId++;
-        const timerRequest = setTimeout(() => {
-          pending.delete(id);
+        if (settled) {
           resolveRequest(undefined);
-        }, timeoutMs - 1000);
-        pending.set(id, (message) => {
-          clearTimeout(timerRequest);
-          resolveRequest(message);
-        });
+          return;
+        }
+        pending.set(id, resolveRequest);
         try {
           child.stdin.write(
             JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n',
           );
         } catch {
+          pending.delete(id);
           resolveRequest(undefined);
         }
       });

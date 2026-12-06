@@ -20,10 +20,13 @@ type Client = {
   status: string;
   plan: string;
   note: string;
+  showInBar: boolean;
   windows: ClientWindow[];
 };
 
 type ClientSnapshot = {
+  revision: number;
+  pending: number;
   updatedAt: string;
   clients: Client[];
 };
@@ -105,8 +108,11 @@ function parseClients(payload: string): ClientSnapshot | undefined {
   }
   if (!raw || typeof raw !== 'object') return undefined;
 
-  const rows = Array.isArray(raw.providers) ? raw.providers : [];
+  if (!Array.isArray(raw.providers)) return undefined;
+  const rows = raw.providers;
   return {
+    revision: numberOf(raw.revision),
+    pending: numberOf(raw.pending),
     updatedAt: textOf(raw.generatedAt),
     clients: rows.map((row: any) => ({
       id: textOf(row?.id),
@@ -114,6 +120,7 @@ function parseClients(payload: string): ClientSnapshot | undefined {
       status: textOf(row?.status),
       plan: textOf(row?.plan),
       note: textOf(row?.note),
+      showInBar: row?.showInBar !== false,
       windows: (Array.isArray(row?.windows) ? row.windows : []).map((item: any) => ({
         label: textOf(item?.label),
         remainingPercent: numberOf(item?.remainingPercent),
@@ -194,118 +201,107 @@ function clientTag(client: Client): RenderTree {
     const top = headline(client);
     if (top) {
       if (top.unlimited) return Tag({ label: `${client.name} 不限` });
-      if (top.unknown) return Tag({ label: `${client.name} 未知` });
+      if (top.unknown) return Tag({ label: `${client.name} 无法获取额度`, tone: 'danger' });
       return Tag({
         label: `${client.name} ${Math.round(top.remainingPercent)}%`,
         tone: percentTone(top.remainingPercent),
       });
     }
-    return Tag({ label: `${client.name} ${client.plan || '可用'}` });
+    return Tag({ label: `${client.name} 无法获取额度`, tone: 'danger' });
   }
   if (client.status === 'signed-out') return Tag({ label: `${client.name} 未登录`, tone: 'warning' });
   if (client.status === 'not-installed') return Tag({ label: `${client.name} 未安装` });
   if (client.status === 'auth-only') return Tag({ label: `${client.name} 已登录` });
-  return Tag({ label: `${client.name} 不可用`, tone: 'danger' });
+  return Tag({ label: `${client.name} 无法获取额度`, tone: 'danger' });
 }
 
-/**
- * The clients the band shows, the ones closest to their limit first: the
- * number worth watching is the one that runs out soonest.
- */
-function bandOrder(clients: Client[]): Client[] {
-  return [...clients].sort((left, right) => {
-    const leftTop = headline(left);
-    const rightTop = headline(right);
-    if (leftTop && rightTop) return leftTop.remainingPercent - rightTop.remainingPercent;
-    if (leftTop) return -1;
-    if (rightTop) return 1;
-    return 0;
-  });
+
+type SnapshotState = { status: string; reason: string; payload: string; updatedAt: string };
+
+type QuotaArgs = { partial: true; refresh?: boolean; after?: number };
+type WriteSnapshot = (value: SnapshotState) => unknown;
+
+async function readClients(
+  original: SnapshotState,
+  call: (args: QuotaArgs) => Promise<McpResult>,
+  write: WriteSnapshot,
+  refresh = false,
+): Promise<void> {
+  if (original.status === 'refreshing') return;
+  let payload = original.payload;
+  let after: number | undefined;
+  await write({ ...original, status: 'refreshing', reason: '' });
+
+  try {
+    for (;;) {
+      const result = await call({
+        partial: true,
+        ...(after === undefined ? { refresh } : { after }),
+      });
+      const text = payloadText(result);
+      if (result.isError) throw new Error(text || '供应商额度读取失败');
+      const snapshot = parseClients(text);
+      if (!snapshot) throw new Error('供应商额度响应格式错误');
+      const pending = snapshot.pending > 0 && snapshot.revision !== after;
+      if (snapshot.clients.length || !pending) payload = text;
+      await write({
+        status: pending ? 'refreshing' : 'ready', reason: '', payload, updatedAt: nowText(),
+      });
+      if (!pending) return;
+      after = snapshot.revision;
+    }
+  } catch (error) {
+    await write({ ...original, status: 'error', reason: errorText(error), payload });
+  }
+}
+
+async function readLocalUsage(call: () => Promise<McpResult>, write: WriteSnapshot): Promise<void> {
+  try {
+    const result = await call();
+    const payload = payloadText(result);
+    if (result.isError) throw new Error(payload || '本机用量读取失败');
+    await write({ status: 'ready', reason: '', payload, updatedAt: nowText() });
+  } catch (error) {
+    await write({ status: 'error', reason: errorText(error), payload: '', updatedAt: '' });
+  }
 }
 
 export const register: Register = (on) => {
-  // Read the quotas once when the plugin becomes active, then keep them fresh every minute.
   on('session.start', async (ctx) => {
-            let clientsRetried = false;
-            const readClients = async () => {
-              try {
-                const result = await ctx.mcp.call('agent-quota', 'account_quota', {});
-                const text = payloadText(result);
-                if (result.isError) throw new Error(text || '客户端额度读取失败');
-                await ctx.state.set('clients', {
-                  status: 'ready',
-                  reason: '',
-                  payload: text,
-                  updatedAt: nowText(),
-                });
-              } catch (error) {
-                // One source failing must not hide the other one.
-                await ctx.state.set('clients', {
-                  status: 'error',
-                  reason: errorText(error),
-                  payload: '',
-                  updatedAt: '',
-                });
-                if (!clientsRetried) {
-                  // Right after a plugin update the MCP server can still be restarting.
-                  clientsRetried = true;
-                  ctx.clock.after(4000, async () => {
-                    await readClients();
-                  });
-                }
-              }
-            };
-
-            const readQuota = async () => {
-              try {
-                const result = await ctx.mcp.call('agent-quota', 'agent_quota', {});
-                const text = payloadText(result);
-                if (result.isError) throw new Error(text || '本机用量读取失败');
-                await ctx.state.set('quota', {
-                  status: 'ready',
-                  reason: '',
-                  payload: text,
-                  updatedAt: nowText(),
-                });
-              } catch (error) {
-                await ctx.state.set('quota', {
-                  status: 'error',
-                  reason: errorText(error),
-                  payload: '',
-                  updatedAt: '',
-                });
-              }
-            };
-
-    const load = async () => {
-      await readClients();
-      await readQuota();
-    };
-
+    const read = () => readClients(
+      ctx.state.get('clients'),
+      (args) => ctx.mcp.call('agent-quota', 'account_quota', args),
+      (value) => ctx.state.set('clients', value),
+    );
+    const load = () => Promise.all([
+      read(),
+      readLocalUsage(
+        () => ctx.mcp.call('agent-quota', 'agent_quota', { localOnly: true }),
+        (value) => ctx.state.set('quota', value),
+      ),
+    ]);
     await load();
-    // The quotas are read again every minute, so the band stays current.
-    ctx.clock.every(60_000, async () => {
-      await load();
-    });
+    if (ctx.state.get('clients').status === 'error') ctx.clock.after(4000, async () => { await read(); });
+    ctx.clock.every(60_000, async () => { await load(); });
   });
 
   // The band: one line of client quotas, one line of buttons.
   on('ui.render', { site: 'above-prompt' }, async (ctx, e, next) => {
     const clients = ctx.state.get('clients');
-    const snapshot = clients.status === 'ready' ? parseClients(clients.payload) : undefined;
+    const snapshot = parseClients(clients.payload);
 
+    const bandClients = snapshot?.clients.filter((client) => client.showInBar) ?? [];
     let summary: RenderTree;
-    if (clients.status === 'loading') {
+    if (!bandClients.length && clients.status === 'refreshing') {
       summary = Spinner({ label: '正在读取客户端额度…' });
-    } else if (clients.status === 'error') {
+    } else if (!snapshot && clients.status === 'error') {
       summary = [
         Tag({ label: '额度读取失败', tone: 'danger' }),
         Text({ size: 'sm', tone: 'secondary', children: '点击刷新重试' }),
       ];
-    } else if (snapshot && snapshot.clients.length) {
-      const ordered = bandOrder(snapshot.clients);
-      const shown = ordered.slice(0, 4);
-      const hidden = ordered.length - shown.length;
+    } else if (bandClients.length) {
+      const shown = bandClients.slice(0, 4);
+      const hidden = bandClients.length - shown.length;
       summary = [
         Text({ size: 'sm', weight: 'medium', children: '客户端额度' }),
         ...shown.map((client) => clientTag(client)),
@@ -316,7 +312,7 @@ export const register: Register = (on) => {
     } else {
       summary = [
         Text({ size: 'sm', weight: 'medium', children: '客户端额度' }),
-        Text({ size: 'sm', tone: 'secondary', children: '尚未读取' }),
+        Text({ size: 'sm', tone: 'secondary', children: snapshot ? '未选择要在对话栏显示的供应商' : '尚未读取' }),
       ];
     }
 
@@ -342,36 +338,12 @@ export const register: Register = (on) => {
               label: '刷新',
               icon: 'refresh',
               variant: 'plain',
-              onPress: async () => {
-                await ctx.state.set('clients', {
-                  status: 'loading',
-                  reason: '',
-                  payload: '',
-                  updatedAt: '',
-                });
-            const readClients = async () => {
-              try {
-                const result = await ctx.mcp.call('agent-quota', 'account_quota', {});
-                const text = payloadText(result);
-                if (result.isError) throw new Error(text || '客户端额度读取失败');
-                await ctx.state.set('clients', {
-                  status: 'ready',
-                  reason: '',
-                  payload: text,
-                  updatedAt: nowText(),
-                });
-              } catch (error) {
-                // One source failing must not hide the other one.
-                await ctx.state.set('clients', {
-                  status: 'error',
-                  reason: errorText(error),
-                  payload: '',
-                  updatedAt: '',
-                });
-              }
-            };
-            await readClients();
-              },
+              onPress: () => readClients(
+                ctx.state.get('clients'),
+                (args) => ctx.mcp.call('agent-quota', 'account_quota', args),
+                (value) => ctx.state.set('clients', value),
+                true,
+              ),
             }),
             Button({
               key: 'quota-open',
@@ -390,13 +362,28 @@ export const register: Register = (on) => {
   on('ui.render', { site: 'pane', id: 'agent-quota' }, async (ctx, e, next) => {
     const clients = ctx.state.get('clients');
     const quota = ctx.state.get('quota');
-    const clientSnapshot = clients.status === 'ready' ? parseClients(clients.payload) : undefined;
+    const clientSnapshot = parseClients(clients.payload);
     const quotaSnapshot = quota.status === 'ready' ? parseQuota(quota.payload) : undefined;
+    const refresh = async () => {
+      await Promise.all([
+        readClients(
+          ctx.state.get('clients'),
+          (args) => ctx.mcp.call('agent-quota', 'account_quota', args),
+          (value) => ctx.state.set('clients', value),
+          true,
+        ),
+        readLocalUsage(
+          () => ctx.mcp.call('agent-quota', 'agent_quota', { localOnly: true }),
+          (value) => ctx.state.set('quota', value),
+        ),
+      ]);
+    };
+
 
     let body: RenderTree;
-    if (clients.status === 'loading') {
+    if (!clientSnapshot && clients.status === 'refreshing') {
       body = Spinner({ label: '正在读取客户端额度…' });
-    } else if (clients.status === 'error') {
+    } else if (!clientSnapshot && clients.status === 'error') {
       body = [
         Tag({ label: '读取失败', tone: 'danger' }),
         Text({ size: 'base', children: clients.reason || '额度读取失败' }),
@@ -404,58 +391,7 @@ export const register: Register = (on) => {
           key: 'quota-retry',
           label: '重试',
           icon: 'refresh',
-          onPress: async () => {
-            await ctx.state.set('clients', {
-              status: 'loading',
-              reason: '',
-              payload: '',
-              updatedAt: '',
-            });
-            const readClients = async () => {
-              try {
-                const result = await ctx.mcp.call('agent-quota', 'account_quota', {});
-                const text = payloadText(result);
-                if (result.isError) throw new Error(text || '客户端额度读取失败');
-                await ctx.state.set('clients', {
-                  status: 'ready',
-                  reason: '',
-                  payload: text,
-                  updatedAt: nowText(),
-                });
-              } catch (error) {
-                // One source failing must not hide the other one.
-                await ctx.state.set('clients', {
-                  status: 'error',
-                  reason: errorText(error),
-                  payload: '',
-                  updatedAt: '',
-                });
-              }
-            };
-            await readClients();
-
-            const readQuota = async () => {
-              try {
-                const result = await ctx.mcp.call('agent-quota', 'agent_quota', {});
-                const text = payloadText(result);
-                if (result.isError) throw new Error(text || '本机用量读取失败');
-                await ctx.state.set('quota', {
-                  status: 'ready',
-                  reason: '',
-                  payload: text,
-                  updatedAt: nowText(),
-                });
-              } catch (error) {
-                await ctx.state.set('quota', {
-                  status: 'error',
-                  reason: errorText(error),
-                  payload: '',
-                  updatedAt: '',
-                });
-              }
-            };
-            await readQuota();
-          },
+          onPress: refresh,
         }),
       ];
     } else if (!clientSnapshot || !clientSnapshot.clients.length) {
@@ -469,58 +405,7 @@ export const register: Register = (on) => {
           key: 'quota-refresh-empty',
           label: '刷新',
           icon: 'refresh',
-          onPress: async () => {
-            await ctx.state.set('clients', {
-              status: 'loading',
-              reason: '',
-              payload: '',
-              updatedAt: '',
-            });
-            const readClients = async () => {
-              try {
-                const result = await ctx.mcp.call('agent-quota', 'account_quota', {});
-                const text = payloadText(result);
-                if (result.isError) throw new Error(text || '客户端额度读取失败');
-                await ctx.state.set('clients', {
-                  status: 'ready',
-                  reason: '',
-                  payload: text,
-                  updatedAt: nowText(),
-                });
-              } catch (error) {
-                // One source failing must not hide the other one.
-                await ctx.state.set('clients', {
-                  status: 'error',
-                  reason: errorText(error),
-                  payload: '',
-                  updatedAt: '',
-                });
-              }
-            };
-            await readClients();
-
-            const readQuota = async () => {
-              try {
-                const result = await ctx.mcp.call('agent-quota', 'agent_quota', {});
-                const text = payloadText(result);
-                if (result.isError) throw new Error(text || '本机用量读取失败');
-                await ctx.state.set('quota', {
-                  status: 'ready',
-                  reason: '',
-                  payload: text,
-                  updatedAt: nowText(),
-                });
-              } catch (error) {
-                await ctx.state.set('quota', {
-                  status: 'error',
-                  reason: errorText(error),
-                  payload: '',
-                  updatedAt: '',
-                });
-              }
-            };
-            await readQuota();
-          },
+          onPress: refresh,
         }),
       ];
     } else {
@@ -533,6 +418,7 @@ export const register: Register = (on) => {
           gap: '3',
           children: [
             Text({ size: 'sm', weight: 'medium', children: '客户端额度' }),
+            clientSnapshot.pending > 0 ? Text({ size: 'xs', tone: 'secondary', children: '正在读取其余额度…' }) : undefined,
             ...clientSnapshot.clients.map((client) =>
               Box({
                 key: `client-${client.id}`,
@@ -559,7 +445,7 @@ export const register: Register = (on) => {
                                   ? '未登录'
                                   : client.status === 'not-installed'
                                     ? '未安装'
-                                    : '不可用',
+                                    : '无法获取额度',
                               tone: client.status === 'signed-out' ? 'warning' : 'danger',
                             }),
                     ],
@@ -583,15 +469,15 @@ export const register: Register = (on) => {
                               children: formatReset(item.resetsInSeconds) || '—',
                             }),
                             Tag({
-                              label: `${Math.round(item.remainingPercent)}%`,
-                              tone: percentTone(item.remainingPercent),
+                              label: item.unlimited ? '不限' : item.unknown ? '未知' : `${Math.round(item.remainingPercent)}%`,
+                              tone: item.unlimited || item.unknown ? undefined : percentTone(item.remainingPercent),
                             }),
                           ],
                         }),
                       ],
                     }),
                   ),
-                  client.note
+                  client.note && client.status !== 'error'
                     ? Text({ size: 'xs', tone: 'tertiary', children: client.note })
                     : undefined,
                 ],
@@ -668,56 +554,7 @@ export const register: Register = (on) => {
               key: 'quota-refresh-pane',
               label: '刷新',
               icon: 'refresh',
-              onPress: async () => {
-                await ctx.state.set('clients', {
-                  status: 'loading',
-                  reason: '',
-                  payload: '',
-                  updatedAt: '',
-                });
-                const readClients = async () => {
-                  try {
-                    const result = await ctx.mcp.call('agent-quota', 'account_quota', {});
-                    const text = payloadText(result);
-                    if (result.isError) throw new Error(text || '客户端额度读取失败');
-                    await ctx.state.set('clients', {
-                      status: 'ready',
-                      reason: '',
-                      payload: text,
-                      updatedAt: nowText(),
-                    });
-                  } catch (error) {
-                    await ctx.state.set('clients', {
-                      status: 'error',
-                      reason: errorText(error),
-                      payload: '',
-                      updatedAt: '',
-                    });
-                  }
-                };
-                await readClients();
-                const readQuota = async () => {
-                  try {
-                    const result = await ctx.mcp.call('agent-quota', 'agent_quota', {});
-                    const text = payloadText(result);
-                    if (result.isError) throw new Error(text || '本机用量读取失败');
-                    await ctx.state.set('quota', {
-                      status: 'ready',
-                      reason: '',
-                      payload: text,
-                      updatedAt: nowText(),
-                    });
-                  } catch (error) {
-                    await ctx.state.set('quota', {
-                      status: 'error',
-                      reason: errorText(error),
-                      payload: '',
-                      updatedAt: '',
-                    });
-                  }
-                };
-                await readQuota();
-              },
+              onPress: refresh,
             }),
             Button({
               key: 'quota-close',

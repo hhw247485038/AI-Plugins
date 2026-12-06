@@ -1,11 +1,11 @@
-// The MiniMax Code account: the Token Plan quota windows the account has left.
+// The MiniMax account: the Token Plan quota windows the account has left.
 
 import { readPlanQuota } from '../quota-core.mjs';
 import { providerShell } from '../provider-cli.mjs';
 
 export async function readMiniMaxCode() {
   const plan = await readPlanQuota();
-  const provider = providerShell('minimax-code', 'MiniMax Code', '账号 Token Plan 接口');
+  const provider = providerShell('minimax-code', 'MiniMax', '账号 Token Plan 接口');
 
   if (plan.status !== 'available') {
     provider.status = plan.reason === 'account-unavailable' ? 'signed-out' : 'error';

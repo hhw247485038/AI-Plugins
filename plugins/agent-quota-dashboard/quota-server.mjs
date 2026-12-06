@@ -5,29 +5,37 @@
 // and never leaves this process.
 
 import { createInterface } from 'node:readline';
+import { join } from 'node:path';
 
-import { readProviderQuotas } from './miniapp/node/provider-quota.mjs';
-import { readQuotaSnapshot } from './miniapp/node/quota-core.mjs';
+import { PROVIDERS, createProviderReader } from './miniapp/node/provider-quota.mjs';
+import { createProviderSettings } from './miniapp/node/provider-settings.mjs';
+import { readQuotaSnapshot, runtimeDataDir } from './miniapp/node/quota-core.mjs';
+
+const pluginDataDir = join(runtimeDataDir(), 'v2', 'plugin-data', 'liveboards', 'miniapp-f8fea820-cada-44d7-bb35-b722688a455d');
+const settings = createProviderSettings(pluginDataDir, PROVIDERS);
+const readProviders = createProviderReader({ readSettings: settings.read });
 
 const TOOLS = [
   {
     name: 'account_quota',
     description:
-      'Read the MiniMax Code Token Plan windows, Codex rate limits, ' +
-      'the OpenCode Go allowance and OpenDesign Design Plan windows.',
-    inputSchema: { type: 'object', properties: {} },
+      'Read quotas for enabled coding-agent clients and custom providers.',
+    inputSchema: { type: 'object', properties: { refresh: { type: 'boolean' }, partial: { type: 'boolean' }, after: { type: 'integer' } } },
   },
   {
     name: 'agent_quota',
     description:
       'Read the quota and token usage of every local Agent: live Token Plan quota windows, ' +
       'per-Agent model and limits, and the tokens each Agent consumed.',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: { type: 'object', properties: { localOnly: { type: 'boolean' } } },
   },
 ];
 
-async function summarize(days) {
-  const snapshot = await readQuotaSnapshot({ days });
+async function summarize(days, localOnly) {
+  const { builtins } = await settings.read();
+  const miniMax = builtins.find((row) => row.id === 'minimax-code');
+  const includePlan = !localOnly && miniMax?.selected !== false && miniMax?.enabled !== false;
+  const snapshot = await readQuotaSnapshot({ days, includePlan });
   const plan = snapshot.plan ?? { status: 'unavailable', models: [] };
   const general =
     (plan.models ?? []).find((model) => model.name === 'general') ?? (plan.models ?? [])[0];
@@ -67,20 +75,11 @@ async function summarize(days) {
   };
 }
 
-/**
- * The client quotas are read from local CLIs, so they are cached for close to a
- * minute: every conversation of this plugin shares this one process.
- */
-const PROVIDER_TTL_MS = 55_000;
-let cachedProviders = undefined;
-
-async function providerSummary() {
-  const now = Date.now();
-  if (cachedProviders && now - cachedProviders.at < PROVIDER_TTL_MS) {
-    return cachedProviders.value;
-  }
-  const snapshot = await readProviderQuotas();
-  const value = {
+async function providerSummary(args) {
+  const snapshot = await readProviders({ refresh: args?.refresh === true, partial: args?.partial === true, after: args?.after });
+  return {
+    revision: snapshot.revision,
+    pending: snapshot.pending,
     generatedAt: snapshot.generatedAt,
     providers: snapshot.providers.map((provider) => ({
       id: provider.id,
@@ -89,9 +88,11 @@ async function providerSummary() {
       plan: provider.plan,
       note: provider.note,
       source: provider.source,
+      showInBar: provider.showInBar,
       windows: provider.windows.map((window) => ({
         id: window.id,
         label: window.label,
+        durationSeconds: window.durationSeconds,
         remainingPercent: window.remainingPercent,
         resetsInSeconds: window.resetsInSeconds,
         unlimited: window.unlimited ?? false,
@@ -99,8 +100,6 @@ async function providerSummary() {
       })),
     })),
   };
-  cachedProviders = { at: now, value };
-  return value;
 }
 
 async function answer(method, params) {
@@ -113,14 +112,14 @@ async function answer(method, params) {
   }
   if (method === 'tools/list') return { tools: TOOLS };
   if (method === 'tools/call' && params?.name === 'account_quota') {
-    const summary = await providerSummary();
+    const summary = await providerSummary(params?.arguments);
     return {
       content: [{ type: 'text', text: JSON.stringify(summary) }],
     };
   }
   if (method === 'tools/call' && params?.name === 'agent_quota') {
     const days = Number(params?.arguments?.days);
-    const summary = await summarize(Number.isFinite(days) && days > 0 ? days : 30);
+    const summary = await summarize(Number.isFinite(days) && days > 0 ? days : 30, params?.arguments?.localOnly === true);
     return {
       content: [{ type: 'text', text: JSON.stringify(summary) }],
     };
