@@ -71,6 +71,7 @@ export function createProviderReader({
     const byId = new Map(configured.map((entry) => [entry.id, entry]));
     const order = [...new Set([...(settings.order ?? []), ...byId.keys()])];
     const ordered = order.flatMap((id) => byId.has(id) ? [byId.get(id)] : []);
+    const configuredProviders = ordered.map(({ id, showInBar }) => ({ id, showInBar: showInBar !== false }));
     const records = new Map(ordered.map((entry) => {
       const source = JSON.stringify([entry.url, entry.valuePath, entry.valueType, entry.resetPath, entry.label, entry.tokenEnv]);
       const previous = current?.records.get(entry.id);
@@ -91,6 +92,7 @@ export function createProviderReader({
       revision: request.revision,
       pending: request.pending,
       generatedAt: new Date(request.at).toISOString(),
+      configuredProviders,
       providers: Array.from(records.values(), (record) => record.result).filter(Boolean),
     });
     request.done = Promise.all(ordered.map(async (entry) => {

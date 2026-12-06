@@ -81,6 +81,7 @@ async function providerSummary(args) {
     revision: snapshot.revision,
     pending: snapshot.pending,
     generatedAt: snapshot.generatedAt,
+    configuredProviders: snapshot.configuredProviders,
     providers: snapshot.providers.map((provider) => ({
       id: provider.id,
       name: provider.name,

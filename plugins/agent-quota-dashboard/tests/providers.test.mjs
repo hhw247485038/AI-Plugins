@@ -164,6 +164,10 @@ test('the dashboard and MCP show fast data while a custom source is still pendin
     let snapshot = await read();
     while (snapshot.pending && !snapshot.providers.length) snapshot = await read(snapshot.revision);
     assert.equal(snapshot.pending, 1);
+    assert.deepEqual(snapshot.configuredProviders, [
+      { id: 'custom-slow', showInBar: false },
+      { id: 'custom-fast', showInBar: true },
+    ]);
     assert.deepEqual(snapshot.providers.map(({ id, showInBar, windows }) => [id, showInBar, windows[0].remainingPercent]),
       [['custom-fast', true, 71]]);
     return snapshot;

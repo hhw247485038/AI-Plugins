@@ -241,3 +241,45 @@ test('the band keeps the configured provider order even when a later provider ha
   const positions = ['MiniMax 98%', 'OpenDesign 100%', 'Codex 64%', 'OpenCode 95%'].map((name) => tree.indexOf(name));
   expect(positions.every((index, i) => index >= 0 && (i === 0 || index > positions[i - 1]))).toBe(true);
 });
+
+test('a scheduled refresh keeps existing tags when only one supplier has returned', async () => {
+  let release: () => void = () => {};
+  const remaining = new Promise<void>((resolve) => { release = resolve; });
+  let calls = 0;
+  const complete = JSON.parse(CLIENTS);
+  const configuredProviders = complete.providers.map((provider: { id: string }) => ({ id: provider.id, showInBar: true }));
+  complete.providers[1].windows[0].remainingPercent = 90;
+  const partial = JSON.stringify({ ...complete, configuredProviders, revision: 11, pending: 3, providers: [complete.providers[1]] });
+  complete.providers[0].status = 'error';
+  complete.providers[0].windows = [];
+  const final = JSON.stringify({ ...complete, configuredProviders, revision: 12, pending: 0 });
+
+  const site = await mount({
+    register,
+    site: 'above-prompt',
+    mcp: async (_server, tool) => {
+      if (tool !== 'account_quota') return { content: [{ type: 'text', text: QUOTA }] };
+      calls++;
+      if (calls === 3) await remaining;
+      return { content: [{ type: 'text', text: calls === 1 ? CLIENTS : calls === 2 ? partial : final }] };
+    },
+  });
+  await waitFor(() => expect(statusOf(site)).toBe('ready'));
+  const refresh = site.advance(60_000);
+  try {
+    await waitFor(() => {
+      expect(statusOf(site)).toBe('refreshing');
+      expect(find(site, { label: 'Codex 90%' })).toBeDefined();
+      expect(find(site, { label: 'Codex 90%' })?.node.key).toBe('quota-provider-codex');
+      expect(find(site, { label: 'MiniMax 42%' })).toBeDefined();
+      expect(find(site, { label: 'OpenCode 95%' })).toBeDefined();
+      expect(find(site, { label: 'OpenDesign 100%' })).toBeDefined();
+    });
+  } finally {
+    release();
+    await refresh;
+  }
+  expect(find(site, { label: 'MiniMax 无法获取额度' })).toBeDefined();
+  expect(find(site, { label: 'MiniMax 无法获取额度' })?.node.key).toBe('quota-provider-minimax-code');
+  expect(find(site, { label: 'MiniMax 42%' })).not.toBeDefined();
+});

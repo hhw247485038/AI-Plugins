@@ -29,6 +29,7 @@ type ClientSnapshot = {
   pending: number;
   updatedAt: string;
   clients: Client[];
+  configuredProviders?: Array<Pick<Client, 'id' | 'showInBar'>>;
 };
 
 type AgentRow = {
@@ -114,6 +115,12 @@ function parseClients(payload: string): ClientSnapshot | undefined {
     revision: numberOf(raw.revision),
     pending: numberOf(raw.pending),
     updatedAt: textOf(raw.generatedAt),
+    configuredProviders: Array.isArray(raw.configuredProviders)
+      ? raw.configuredProviders.map((row: any) => ({
+          id: textOf(row?.id),
+          showInBar: row?.showInBar !== false,
+        }))
+      : undefined,
     clients: rows.map((row: any) => ({
       id: textOf(row?.id),
       name: textOf(row?.name),
@@ -197,24 +204,35 @@ function headline(client: Client): ClientWindow | undefined {
 
 /** One tag per client: its remaining share, or why it has none. */
 function clientTag(client: Client): RenderTree {
+  const badge = (label: string, tone?: Tone) => Tag({
+    key: `quota-provider-${client.id}`,
+    label: `${client.name} ${label}`,
+    tone,
+  });
   if (client.status === 'ok') {
     const top = headline(client);
     if (top) {
-      if (top.unlimited) return Tag({ label: `${client.name} 不限` });
-      if (top.unknown) return Tag({ label: `${client.name} 无法获取额度`, tone: 'danger' });
-      return Tag({
-        label: `${client.name} ${Math.round(top.remainingPercent)}%`,
-        tone: percentTone(top.remainingPercent),
-      });
+      if (top.unlimited) return badge('不限');
+      if (top.unknown) return badge('无法获取额度', 'danger');
+      return badge(`${Math.round(top.remainingPercent)}%`, percentTone(top.remainingPercent));
     }
-    return Tag({ label: `${client.name} 无法获取额度`, tone: 'danger' });
+    return badge('无法获取额度', 'danger');
   }
-  if (client.status === 'signed-out') return Tag({ label: `${client.name} 未登录`, tone: 'warning' });
-  if (client.status === 'not-installed') return Tag({ label: `${client.name} 未安装` });
-  if (client.status === 'auth-only') return Tag({ label: `${client.name} 已登录` });
-  return Tag({ label: `${client.name} 无法获取额度`, tone: 'danger' });
+  if (client.status === 'signed-out') return badge('未登录', 'warning');
+  if (client.status === 'not-installed') return badge('未安装');
+  if (client.status === 'auth-only') return badge('已登录');
+  return badge('无法获取额度', 'danger');
 }
 
+function mergeClientResults(previous: Client[], snapshot: ClientSnapshot): Client[] {
+  if (!snapshot.pending) return snapshot.clients;
+  const latest = new Map([...previous, ...snapshot.clients].map((client) => [client.id, client]));
+  if (!snapshot.configuredProviders) return [...latest.values()];
+  return snapshot.configuredProviders.flatMap(({ id, showInBar }) => {
+    const client = latest.get(id);
+    return client ? [{ ...client, showInBar }] : [];
+  });
+}
 
 type SnapshotState = { status: string; reason: string; payload: string; updatedAt: string };
 
@@ -229,6 +247,7 @@ async function readClients(
 ): Promise<void> {
   if (original.status === 'refreshing') return;
   let payload = original.payload;
+  let visibleClients = parseClients(original.payload)?.clients ?? [];
   let after: number | undefined;
   await write({ ...original, status: 'refreshing', reason: '' });
 
@@ -243,7 +262,13 @@ async function readClients(
       const snapshot = parseClients(text);
       if (!snapshot) throw new Error('供应商额度响应格式错误');
       const pending = snapshot.pending > 0 && snapshot.revision !== after;
-      if (snapshot.clients.length || !pending) payload = text;
+      visibleClients = mergeClientResults(visibleClients, snapshot);
+      payload = JSON.stringify({
+        revision: snapshot.revision,
+        pending: pending ? snapshot.pending : 0,
+        generatedAt: snapshot.updatedAt,
+        providers: visibleClients,
+      });
       await write({
         status: pending ? 'refreshing' : 'ready', reason: '', payload, updatedAt: nowText(),
       });
@@ -317,10 +342,12 @@ export const register: Register = (on) => {
     }
 
     return Box({
+      key: 'quota-band',
       direction: 'column',
       gap: '1',
       children: [
         Box({
+          key: 'quota-band-clients',
           direction: 'row',
           wrap: true,
           gap: '2',
@@ -328,6 +355,7 @@ export const register: Register = (on) => {
           children: summary,
         }),
         Box({
+          key: 'quota-band-actions',
           direction: 'row',
           wrap: true,
           gap: '2',
