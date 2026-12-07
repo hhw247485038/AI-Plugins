@@ -2,14 +2,16 @@ import { once } from 'node:events';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-import { findCli, providerShell, startProcess } from '../provider-cli.mjs';
+import { findCli, providerShell, startProcess, stopQuotaProcess } from '../provider-cli.mjs';
+import { isRetryableQuotaHttpStatus } from '../quota-request.mjs';
 
 export function findKimi() {
   return findCli('kimi', '@moonshot-ai/kimi-code');
 }
 
-async function startKimi(signal, spec = findKimi()) {
+async function startKimi(signal, spec = findKimi(), startupSignal = signal) {
   if (!spec) return;
+  signal.throwIfAborted();
   const child = startProcess(spec, ['web', '--json', '--host', '127.0.0.1']);
   child.stdin.on('error', () => {});
   child.stdin.end();
@@ -20,7 +22,7 @@ async function startKimi(signal, spec = findKimi()) {
   child.once('exit', () => stopped.abort());
   let valid = false;
   try {
-    const [line] = await once(lines, 'line', { signal: AbortSignal.any([signal, stopped.signal, AbortSignal.timeout(4500)]) });
+    const [line] = await once(lines, 'line', { signal: AbortSignal.any([startupSignal, stopped.signal]) });
     const info = JSON.parse(line);
     const url = new URL(info.origin);
     if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || typeof info.token !== 'string' || !info.token) {
@@ -38,20 +40,25 @@ async function startKimi(signal, spec = findKimi()) {
       });
       let body;
       if (response.ok) body = await response.json().catch(() => undefined);
-      else await response.body?.cancel();
+      else void response.body?.cancel().catch(() => {});
       return { status: response.status, data: body?.data ?? body };
     }
     return {
       call,
+      stop() {
+        stopQuotaProcess(child, true);
+      },
       async dispose() {
-        await call('/api/v1/shutdown', 'POST', AbortSignal.timeout(900)).catch(() => {});
-        child.kill();
+        if (!signal.aborted) {
+          await call('/api/v1/shutdown', 'POST', AbortSignal.any([signal, AbortSignal.timeout(900)])).catch(() => {});
+        }
+        stopQuotaProcess(child, signal.aborted);
       },
     };
   } finally {
     lines.close();
     child.stdout.resume();
-    if (!valid) child.kill();
+    if (!valid) stopQuotaProcess(child, true);
   }
 }
 
@@ -104,20 +111,30 @@ export async function readKimi(signal) {
     provider.windows = kimiWindows(result.data);
     if (provider.windows.length) provider.status = 'ok';
     else {
-      provider.status = [401, 403].some((status) => status === result.status || status === result.data?.status)
-        ? 'signed-out' : 'auth-only';
+      if ([401, 403].some((status) => status === result.status || status === result.data?.status)) {
+        provider.status = 'signed-out';
+      } else if (result.status === 200) {
+        provider.status = 'auth-only';
+      } else {
+        provider.retryable = isRetryableQuotaHttpStatus(result.status);
+        provider.note = 'Kimi 本机用量接口返回 HTTP ' + result.status;
+        return provider;
+      }
       provider.note = '请先授权 Kimi Code。没有可用数字时可在官网查看。';
     }
   } catch {
     provider.note = '无法读取 Kimi Code 本机用量，请确认 CLI 支持本机服务。';
   } finally {
-    await server?.dispose();
+    // Quota results should return before process cleanup so a late 401/403
+    // cannot get replaced by the supplier deadline.
+    server?.stop();
   }
   return provider;
 }
 
 export async function beginKimiLogin(signal, openBrowser, spec) {
-  const server = await startKimi(signal, spec);
+  const startupSignal = AbortSignal.any([signal, AbortSignal.timeout(4500)]);
+  const server = await startKimi(signal, spec, startupSignal);
   if (!server) return;
   let polling = false;
   try {

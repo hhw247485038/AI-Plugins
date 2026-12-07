@@ -4,10 +4,12 @@
 
 ## Agent 额度看板
 
-[Agent 额度看板 0.1.1](plugins/agent-quota-dashboard) 可作为本地 Mini App 安装，使用 [MIT 许可证](plugins/agent-quota-dashboard/LICENSE)。
+[Agent 额度看板 0.1.2](plugins/agent-quota-dashboard) 可作为本地 Mini App 安装，使用 [MIT 许可证](plugins/agent-quota-dashboard/LICENSE)。
 
 - 看板默认展示 MiniMax、Codex、OpenCode 和 OpenDesign 的订阅额度。可选择其他供应商并拖动排序，刷新时各卡片原地更新。
+- 单家额度查询每次最多等待 6 秒。查询超时或临时失败时自动重试一次，期间其他供应商可以先更新。
 - Windows 悬浮窗支持调整尺寸、切换浅色或深灰外观、调节透明度，以及缩为一组可拖动的额度圆圈。
+- 在悬浮窗的「外观」中可设置最小化时每行显示 1–8 个圆环，默认 4 个，超出的圆环会自动换行。
 - 精简视图和圆圈显示每个订阅周期最短的一档额度。单击圆圈可恢复看板。
 
 插件运行时读取本机已有的账户配置。MiniMax Code 会在本地预览时生成开发所需的编辑器类型。

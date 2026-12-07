@@ -122,8 +122,8 @@ public static class QuotaBadgeRegion {
         Interlocked.Increment(ref cancellation);
     }
 
-    public static void Apply(int badgeCount) {
-        if (badgeCount < 0 || badgeCount > 4) throw new ArgumentOutOfRangeException("badgeCount");
+    public static void Apply(int badgeCount, int columns, int diameter, int width, int height) {
+        if (badgeCount < 0 || badgeCount > 24) throw new ArgumentOutOfRangeException("badgeCount");
         IntPtr window = FindQuotaWindow();
 
         if (badgeCount == 0) {
@@ -140,17 +140,20 @@ public static class QuotaBadgeRegion {
             Point origin = new Point();
             if (scale <= 0 || !GetWindowRect(window, out outer) ||
                 !GetClientRect(window, out client) || !ClientToScreen(window, ref origin) ||
-                Math.Abs(client.Right / scale - 200) > 4 || Math.Abs(client.Bottom / scale - 200) > 4)
+                Math.Abs(client.Right / scale - width) > 4 || Math.Abs(client.Bottom / scale - height) > 4)
                 throw new InvalidOperationException("Quota popout is not at its dock size.");
 
-            // The web view places 40 px circles 4 px apart and leaves 8 px of body padding.
-            int bottom = origin.Y - outer.Top + client.Bottom - (int)Math.Round(8 * scale);
+            // Rows and the circles in each row align to the bottom-right of the view.
+            int bottomEdge = origin.Y - outer.Top + client.Bottom;
             int rightEdge = origin.X - outer.Left + client.Right;
-            int size = (int)Math.Round(40 * scale);
+            int size = (int)Math.Round(diameter * scale);
+            int step = diameter + 4;
+            int rows = (badgeCount + columns - 1) / columns;
             region = CreateRectRgn(0, 0, 0, 0);
             if (region == IntPtr.Zero) throw new InvalidOperationException("Could not allocate the quota window region.");
             for (int index = 0; index < badgeCount; index++) {
-                int right = rightEdge - (int)Math.Round((8 + 44 * index) * scale);
+                int right = rightEdge - (int)Math.Round((8 + step * (index % columns)) * scale);
+                int bottom = bottomEdge - (int)Math.Round((8 + step * (rows - 1 - index / columns)) * scale);
                 IntPtr circle = CreateEllipticRgn(right - size - 1, bottom - size - 1, right + 1, bottom + 1);
                 if (circle == IntPtr.Zero) throw new InvalidOperationException("Could not allocate the quota badge region.");
                 try {
@@ -181,9 +184,14 @@ while ($null -ne ($line = [Console]::ReadLine())) {
         } elseif ($line -match '^move (-?\d+) (-?\d+)$') {
             $started = [QuotaBadgeRegion]::StartMove([int]$Matches[1], [int]$Matches[2])
             [Console]::WriteLine($(if ($started) {'ok'} else {'ignored'}))
-        } else {
-            [QuotaBadgeRegion]::Apply([int]$line)
+        } elseif ($line -eq 'clear') {
+            [QuotaBadgeRegion]::Apply(0, 0, 0, 0, 0)
             [Console]::WriteLine('ok')
+        } elseif ($line -match '^clip (\d+) (\d+) (\d+) (\d+) (\d+)$') {
+            [QuotaBadgeRegion]::Apply([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4], [int]$Matches[5])
+            [Console]::WriteLine('ok')
+        } else {
+            [Console]::WriteLine('error')
         }
     } catch {
         [Console]::WriteLine('error')

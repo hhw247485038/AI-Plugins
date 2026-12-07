@@ -1,6 +1,7 @@
 // Shared reader for the dashboard and the conversation status bar.
 
 import { providerShell } from '../provider-cli.mjs';
+import { PROVIDER_TIMEOUT_MS, readQuotaWithRetry } from '../quota-request.mjs';
 import { readClaudeCode } from './claude-code.mjs';
 import { readGemini } from './gemini.mjs';
 import { readKimi } from './kimi.mjs';
@@ -22,30 +23,19 @@ export const PROVIDERS = [
   { id: 'claude-code', name: 'Claude Code', read: readClaudeCode, selectedByDefault: false },
 ];
 
-export const PROVIDER_TIMEOUT_MS = 11_000;
+export { PROVIDER_TIMEOUT_MS };
 
-function failed(entry, note) {
-  return { ...providerShell(entry.id, entry.name, ''), note };
-}
-
-async function readBounded(entry, timeoutMs) {
-  const controller = new AbortController();
-  let timer;
-  try {
-    return await Promise.race([
-      new Promise((resolve) => {
-        timer = setTimeout(() => {
-          resolve(failed(entry, '读取超时，稍后可单独重试'));
-          controller.abort();
-        }, timeoutMs);
-      }),
-      Promise.resolve().then(() => entry.read(controller.signal)),
-    ]);
-  } catch {
-    return failed(entry, '额度暂时不可用');
-  } finally {
-    clearTimeout(timer);
-  }
+function readSupplier(entry, timeoutMs) {
+  // The detailed MiniMax endpoint and the provider card share one pending read.
+  if (entry.read === readMiniMaxCode) return readMiniMaxCode();
+  return readQuotaWithRetry((signal) => entry.read(signal), {
+    timeoutMs,
+    shouldRetry: (result) => result.status === 'error' && result.retryable !== false,
+    onFailure: (timedOut) => ({
+      ...providerShell(entry.id, entry.name, ''),
+      note: timedOut ? '读取额度超时' : '额度暂时不可用',
+    }),
+  });
 }
 
 function orderWindows(windows) {
@@ -96,7 +86,7 @@ export function createProviderReader({
       providers: Array.from(records.values(), (record) => record.result).filter(Boolean),
     });
     request.done = Promise.all(ordered.map(async (entry) => {
-      const result = await readBounded(entry, timeoutMs);
+      const { retryable: _retryable, ...result } = await readSupplier(entry, timeoutMs);
       records.get(entry.id).result = {
         ...result, id: entry.id, name: entry.name,
         showInBar: entry.showInBar !== false, windows: orderWindows(result.windows),

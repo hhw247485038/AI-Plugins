@@ -88,8 +88,24 @@ export function startProcess(spec, args) {
   });
 }
 
+export function stopQuotaProcess(child, cancelled = false) {
+  if (child.exitCode !== null || child.signalCode !== null || !child.pid) return;
+  if (IS_WINDOWS && cancelled) {
+    const taskkill = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+    // Stop the real CLI as well as a Windows command shim that launched it.
+    const stop = spawn(taskkill, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
+    stop.once('error', () => child.kill());
+    stop.once('exit', (code) => {
+      if (code !== 0 && child.exitCode === null && child.signalCode === null) child.kill();
+    });
+    return;
+  }
+  child.kill();
+}
+
 /** Run a command and collect its output. Never throws. */
-export function runCapture(spec, args, timeoutMs) {
+export function runCapture(spec, args, signal) {
+  if (signal.aborted) return Promise.resolve({ code: null, stdout: '', stderr: '', timedOut: true });
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -98,18 +114,12 @@ export function runCapture(spec, args, timeoutMs) {
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      try {
-        child.kill();
-      } catch {
-        // The child is already gone.
-      }
+      signal.removeEventListener('abort', abort);
+      stopQuotaProcess(child, signal.aborted);
       resolve(result);
     };
-    const timer = setTimeout(
-      () => finish({ code: null, stdout, stderr, timedOut: true }),
-      timeoutMs,
-    );
+    const abort = () => finish({ code: null, stdout, stderr, timedOut: true });
+    signal.addEventListener('abort', abort, { once: true });
     child.stdout?.on('data', (chunk) => {
       stdout += chunk.toString();
     });
@@ -125,7 +135,8 @@ export function runCapture(spec, args, timeoutMs) {
  * The Codex app server speaks JSON-RPC over stdio: initialize, then the account
  * methods. One short-lived process per query, killed as soon as the answer is in.
  */
-export function codexQuery(spec, methods, timeoutMs) {
+export function codexQuery(spec, methods, signal) {
+  if (signal.aborted) return Promise.resolve({ ok: false, error: 'codex-timeout' });
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -138,20 +149,14 @@ export function codexQuery(spec, methods, timeoutMs) {
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
-      try {
-        child.kill();
-      } catch {
-        // The child is already gone.
-      }
+      signal.removeEventListener('abort', abort);
+      stopQuotaProcess(child, signal.aborted);
       for (const waiter of pending.values()) waiter(undefined);
       pending.clear();
       resolve(result);
     };
-    const timer = setTimeout(
-      () => finish({ ok: false, error: 'codex-timeout', stdout, stderr }),
-      timeoutMs,
-    );
+    const abort = () => finish({ ok: false, error: 'codex-timeout', stdout, stderr });
+    signal.addEventListener('abort', abort, { once: true });
 
     child.stdout?.on('data', (chunk) => {
       stdout += chunk.toString();

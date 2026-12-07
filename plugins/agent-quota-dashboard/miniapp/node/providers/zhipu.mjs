@@ -4,6 +4,7 @@ import { join } from 'node:path';
 
 import { credentialText, readCredentials } from './credentials.mjs';
 import { providerShell } from '../provider-cli.mjs';
+import { isRetryableQuotaHttpStatus } from '../quota-request.mjs';
 
 const DOMESTIC = 'https://open.bigmodel.cn';
 const INTERNATIONAL = 'https://api.z.ai';
@@ -76,9 +77,10 @@ export async function readZhipu(signal) {
       provider.status = provider.windows.length ? 'ok' : 'auth-only';
       if (!provider.windows.length) provider.note = '接口未返回个人订阅额度，请打开官网查看。';
     } else {
-      await response.body?.cancel();
+      void response.body?.cancel().catch(() => {});
       provider.status = [401, 403].includes(response.status) ? 'signed-out' : 'error';
       provider.note = 'GLM 用量接口返回 HTTP ' + response.status;
+      provider.retryable = isRetryableQuotaHttpStatus(response.status);
     }
   } catch {
     provider.note = 'GLM 用量暂时无法读取。';

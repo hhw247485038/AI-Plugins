@@ -1,4 +1,5 @@
 import { providerShell } from '../provider-cli.mjs';
+import { isRetryableQuotaHttpStatus } from '../quota-request.mjs';
 
 const MAX_BYTES = 1024 * 1024;
 
@@ -53,9 +54,10 @@ export async function readCustomProvider(entry, signal) {
     return provider;
   }
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    void response.body?.cancel().catch(() => {});
     provider.note = '额度接口返回 HTTP ' + response.status;
     if ([401, 403].includes(response.status)) provider.status = 'signed-out';
+    provider.retryable = isRetryableQuotaHttpStatus(response.status);
     return provider;
   }
 
@@ -69,6 +71,7 @@ export async function readCustomProvider(entry, signal) {
   const percent = field(value, entry.valuePath);
   if (!Number.isFinite(percent) || percent < 0 || percent > 100) {
     provider.note = '配置的额度字段没有返回 0 到 100 的百分比';
+    provider.retryable = false;
     return provider;
   }
   const reset = entry.resetPath ? field(value, entry.resetPath) : undefined;

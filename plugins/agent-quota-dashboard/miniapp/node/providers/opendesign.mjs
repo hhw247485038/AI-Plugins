@@ -10,10 +10,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { clampPercent, providerShell, secondsUntil } from '../provider-cli.mjs';
+import { fetchQuotaJson, isRetryableQuotaHttpStatus } from '../quota-request.mjs';
 import { credentialText, readCredentials } from './credentials.mjs';
 
 const DEFAULT_API_URL = 'https://amr-api.open-design.ai';
-const TIMEOUT_MS = 12_000;
 
 /** The config file path the vendor's own daemon uses. */
 function configPath() {
@@ -82,31 +82,6 @@ function readLogin() {
   return { ok: true, controlKey };
 }
 
-/** One read-only request against the control plane. Never throws. */
-async function fetchJson(url, controlKey) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
-  try {
-    const response = await fetch(url, {
-      headers: { authorization: `Bearer ${controlKey}`, accept: 'application/json' },
-      redirect: 'error',
-      signal: controller.signal,
-    });
-    const text = await response.text();
-    let body;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      body = undefined;
-    }
-    return { ok: response.ok, status: response.status, body };
-  } catch {
-    return { ok: false, status: 0, body: undefined };
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /** The remaining share of a window, computed in BigInt so a huge pool stays exact. */
 function remainingPercent(used, limit) {
   const usedCount = BigInt(String(used ?? '').trim());
@@ -153,7 +128,7 @@ function pickWorkspace(body) {
 }
 
 /** The OpenDesign account: the Design Plan windows the account has left. */
-export async function readOpenDesign() {
+export async function readOpenDesign(signal) {
   const provider = providerShell('open-design', 'OpenDesign', 'amr-api.open-design.ai · billing/preflight');
 
   const login = readLogin();
@@ -163,9 +138,10 @@ export async function readOpenDesign() {
     return provider;
   }
 
-  const workspaces = await fetchJson(`${DEFAULT_API_URL}/api/v1/workspaces`, login.controlKey);
+  const workspaces = await fetchQuotaJson(`${DEFAULT_API_URL}/api/v1/workspaces`, login.controlKey, signal);
   if (!workspaces.ok) {
     provider.status = workspaces.status === 401 || workspaces.status === 403 ? 'signed-out' : 'error';
+    provider.retryable = isRetryableQuotaHttpStatus(workspaces.status);
     provider.note =
       workspaces.status === 401 || workspaces.status === 403
         ? 'OpenDesign 控制台拒绝了本次凭据（额度需要 controlKey，推理用的 sk-amr- 密钥无效）'
@@ -181,9 +157,10 @@ export async function readOpenDesign() {
   }
 
   const preflightUrl = `${DEFAULT_API_URL}/api/v1/workspaces/${encodeURIComponent(workspace.id)}/billing/preflight`;
-  const preflight = await fetchJson(preflightUrl, login.controlKey);
+  const preflight = await fetchQuotaJson(preflightUrl, login.controlKey, signal);
   if (!preflight.ok) {
     provider.status = preflight.status === 401 || preflight.status === 403 ? 'signed-out' : 'error';
+    provider.retryable = isRetryableQuotaHttpStatus(preflight.status);
     provider.note =
       preflight.status === 401 || preflight.status === 403
         ? 'OpenDesign 控制台拒绝了本次凭据'

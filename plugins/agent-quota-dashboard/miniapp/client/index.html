@@ -496,7 +496,10 @@
 
       .widget-orbs {
         display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
         gap: 4px;
+        width: var(--orb-grid-width, 40px);
       }
 
       .widget-orb {
@@ -505,14 +508,15 @@
         align-content: center;
         justify-items: center;
         gap: 2px;
-        width: 40px;
-        height: 40px;
+        flex: 0 0 auto;
+        width: var(--orb-diameter, 40px);
+        height: var(--orb-diameter, 40px);
         padding: 0;
         border: 1px solid var(--widget-edge);
         border-radius: 50%;
         background: rgb(var(--widget-surface) / var(--widget-opacity));
         color: var(--widget-text);
-        font-size: 11px;
+        font-size: calc(var(--orb-diameter, 40px) * .275);
         font-weight: 700;
         font-variant-numeric: tabular-nums;
         line-height: 1;
@@ -526,10 +530,10 @@
       }
 
       .widget-orb-name {
-        max-width: 33px;
+        max-width: calc(var(--orb-diameter, 40px) * .825);
         overflow: hidden;
         color: var(--widget-muted);
-        font-size: 7px;
+        font-size: calc(var(--orb-diameter, 40px) * .175);
         text-overflow: ellipsis;
         white-space: nowrap;
       }
@@ -658,6 +662,19 @@
 
       .widget-opacity-row {
         margin-top: 11px;
+      }
+
+      .widget-orb-columns {
+        margin-top: 11px;
+      }
+
+      .widget-orb-columns select {
+        padding: 3px 6px;
+        border: 1px solid var(--widget-line);
+        border-radius: 5px;
+        background: var(--widget-popover);
+        color: var(--widget-text);
+        font: inherit;
       }
 
       .widget-opacity-row output {
@@ -1229,6 +1246,15 @@
                 <output id="widget-opacity-value" for="widget-opacity">82%</output>
               </div>
               <input class="widget-opacity-range" id="widget-opacity" type="range" min="35" max="100" value="82">
+              <div class="widget-setting-line widget-orb-columns">
+                <label for="widget-orb-columns">最小化后每行圆环数</label>
+                <select id="widget-orb-columns">
+                  <option value="1">1</option><option value="2">2</option>
+                  <option value="3">3</option><option value="4" selected>4</option>
+                  <option value="5">5</option><option value="6">6</option>
+                  <option value="7">7</option><option value="8">8</option>
+                </select>
+              </div>
             </div>
           </div>
           <button id="widget-dock" class="widget-button widget-icon-button widget-dock" type="button" aria-label="移到右下角并缩小" title="移到右下角并缩小">↘</button>
@@ -1262,6 +1288,7 @@
           widgetSettings: document.getElementById('widget-settings'),
           widgetOpacity: document.getElementById('widget-opacity'),
           widgetOpacityValue: document.getElementById('widget-opacity-value'),
+          widgetOrbColumns: document.getElementById('widget-orb-columns'),
           widgetResize: document.getElementById('widget-resize'),
           subtitle: document.getElementById('subtitle'),
           refresh: document.getElementById('refresh'),
@@ -1303,8 +1330,12 @@
         var widgetSizes = { expanded: { width: 480, height: 400 }, compact: { width: 360, height: 272 } };
         var widgetCompact = false;
         var dockMinimized = false;
-        var orbClipCount;
+        var orbColumns = 4;
+        var orbClipKey;
         var orbClipWrite = Promise.resolve();
+        var dockPositionInitialized = false;
+        var dockLayoutWrite;
+        var dockLayoutPending = false;
         var ignoreOrbClick = false;
         var nativePositionChanged = false;
         var refreshOrbsAfterDrag = false;
@@ -1952,7 +1983,7 @@
             return;
           }
           var names = { OpenCode: 'OC', OpenDesign: 'OD' };
-          var entries = list.slice(0, 4).map(function (provider) {
+          var entries = list.map(function (provider) {
             var available = hasProviderQuota(provider);
             var item = available ? shortestQuota(provider.windows) : undefined;
             return { id: provider.id, provider: provider.name, label: item?.label, percent: widgetQuotaPercent(item), available };
@@ -1983,9 +2014,7 @@
             button.title = description + '（单击恢复，拖动移动）';
             button.setAttribute('aria-label', '恢复窗口大小 · ' + description);
           });
-          if (dockMinimized && mode === 'window' && !els.widgetDock.disabled && orbClipCount !== undefined) {
-            void updateOrbClip(entries.length).catch(function () {});
-          }
+          syncDockLayout();
         }
 
         var widgetRowVersions = new WeakMap();
@@ -2520,11 +2549,12 @@
         function finishDrag(gesture) {
           dragState = null;
           if (!gesture.orb) return;
+          if (gesture.moving) orbClipKey = undefined;
           delete els.widget.dataset.orbDragging;
           if (refreshOrbsAfterDrag && providers) {
             refreshOrbsAfterDrag = false;
             renderQuotaOrbs(providers.providers || []);
-          }
+          } else syncDockLayout();
         }
 
         function applyMode(next) {
@@ -2537,13 +2567,14 @@
           els.float.hidden = floating || !windowHandle;
           if (!floating) setAppearanceOpen(false);
           if (previous !== mode) {
+            dockPositionInitialized = false;
             widgetLayoutApplied = null;
             if (floating) {
               void requestNativeMove({ action: 'warm' });
               updateWidgetDensity();
               adjustWidgetSize();
             } else {
-              orbClipCount = undefined;
+              orbClipKey = undefined;
               nativePositionChanged = false;
               if (panelQuota) renderPanelQuota(panelQuota);
             }
@@ -2570,7 +2601,8 @@
         }
 
         function widgetBounds() {
-          return dockMinimized ? dockSize : widgetSizes[widgetLayout()];
+          if (!dockMinimized) return widgetSizes[widgetLayout()];
+          return reportedWindowSize || dockOrbLayout();
         }
 
         function clampWidgetSize(width, height) {
@@ -2597,17 +2629,40 @@
           };
         }
 
-        var dockSize = { width: 200, height: 200 };
+        function dockOrbLayout(area = widgetWorkArea()) {
+          var count = Math.max(1, providers?.providers?.length || 0);
+          var columns = Math.min(count, orbColumns);
+          var rows = Math.ceil(count / columns);
+          var diameter = 40;
+          if (area) {
+            var maxWidth = Math.max(200, area.right - area.left - 12);
+            var maxHeight = Math.max(200, area.bottom - area.top - 12);
+            diameter = Math.max(1, Math.min(
+              diameter,
+              Math.floor((maxWidth - 12) / columns) - 4,
+              Math.floor((maxHeight - 12) / rows) - 4,
+            ));
+          }
+          return {
+            count, columns, diameter,
+            width: Math.max(200, 12 + columns * (diameter + 4)),
+            height: Math.max(200, 12 + rows * (diameter + 4)),
+          };
+        }
 
-        function dockBounds(area = widgetWorkArea()) {
-          return area ? fitWidgetToWorkArea(dockSize, { x: area.right, y: area.bottom }, area) : dockSize;
+        function applyOrbGrid(layout) {
+          els.widgetOrbs.style.setProperty('--orb-diameter', layout.diameter + 'px');
+          els.widgetOrbs.style.setProperty('--orb-grid-width', (layout.columns * (layout.diameter + 4) - 4) + 'px');
         }
 
         function setDockMinimized(minimized) {
           dockMinimized = minimized;
           els.widget.dataset.docked = String(minimized);
           els.widgetOrbs.hidden = !minimized;
-          if (minimized) setAppearanceOpen(false);
+          if (minimized) {
+            setAppearanceOpen(false);
+            applyOrbGrid(dockOrbLayout());
+          }
         }
 
         function updateWidgetDensity() {
@@ -2626,22 +2681,61 @@
           return task;
         }
 
-        function updateOrbClip(count) {
-          if (orbClipCount === count) return orbClipWrite;
-          orbClipCount = count;
+        function updateOrbClip(layout) {
+          var key = JSON.stringify(layout || { count: 0 });
+          if (orbClipKey === key) return orbClipWrite;
+          orbClipKey = key;
           var task = orbClipWrite.catch(function () {}).then(async function () {
             var response = await fetch('/api/widget-settings/clip', {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ count: count }),
+              body: key,
             });
             if (!response.ok) throw new Error('badge_clip_failed');
           }).catch(function (error) {
-            if (orbClipCount === count) orbClipCount = undefined;
+            if (orbClipKey === key) orbClipKey = undefined;
             throw error;
           });
           orbClipWrite = task;
           return task;
+        }
+
+        function canUpdateDock() {
+          return mode === 'window' && windowHandle && dockMinimized && widgetSettingsLoaded &&
+            !dragState && !els.widgetDock.disabled;
+        }
+
+        function syncDockLayout() {
+          if (!canUpdateDock()) return;
+          if (dockLayoutWrite) {
+            dockLayoutPending = true;
+            return;
+          }
+          dockLayoutWrite = (async function () {
+            var area = widgetWorkArea();
+            var layout = dockOrbLayout(area);
+            applyOrbGrid(layout);
+            var current = reportedWindowSize;
+            if (!current || Math.abs(current.width - layout.width) > 2 || Math.abs(current.height - layout.height) > 2) {
+              await refreshNativePosition();
+              if (!canUpdateDock()) return;
+              var size = { width: layout.width, height: layout.height };
+              var position = dockPositionInitialized && area && windowPos && reportedWindowSize
+                ? { x: windowPos.x + reportedWindowSize.width - size.width,
+                    y: windowPos.y + reportedWindowSize.height - size.height }
+                : area && { x: area.right, y: area.bottom };
+              await applyWindowSize(area ? fitWidgetToWorkArea(size, position, area) : size);
+            }
+            if (mode === 'window' && dockMinimized) dockPositionInitialized = true;
+            if (canUpdateDock() && !dockLayoutPending) await updateOrbClip(layout);
+          })().catch(function () {
+            els.widgetFoot.textContent = '最小化布局调整失败。';
+          }).finally(function () {
+            dockLayoutWrite = undefined;
+            if (!dockLayoutPending) return;
+            dockLayoutPending = false;
+            syncDockLayout();
+          });
         }
 
         function rememberAppliedBounds(state, bounds) {
@@ -2676,17 +2770,16 @@
         }
 
         function adjustWidgetSize() {
-          if (mode !== 'window' || !windowHandle || !widgetSettingsLoaded || widgetLayoutApplied === widgetCompact) return;
+          if (mode !== 'window' || !windowHandle || !widgetSettingsLoaded) return;
+          if (dockMinimized) {
+            syncDockLayout();
+            return;
+          }
+          if (widgetLayoutApplied === widgetCompact) return;
           widgetLayoutApplied = widgetCompact;
           // Windows' transparent Mini App frame can grow on move while resizable.
           // Enable resizing only while applying a requested layout.
-          var alreadyDockSized = reportedWindowSize &&
-            Math.abs(reportedWindowSize.width - dockSize.width) <= 2 &&
-            Math.abs(reportedWindowSize.height - dockSize.height) <= 2;
-          var bounds = dockMinimized && !alreadyDockSized ? dockBounds() : widgetBounds();
-          void applyWindowSize(bounds).then(function () {
-            if (dockMinimized) return updateOrbClip(els.widgetOrbs.childElementCount);
-          }).catch(function () {
+          void applyWindowSize(widgetBounds()).catch(function () {
             widgetLayoutApplied = null;
             els.widgetFoot.textContent = '窗口尺寸调整失败。';
           });
@@ -2704,6 +2797,9 @@
           widgetSettingsLoaded = true;
           widgetCompact = nextCompact;
           widgetPalette = nextPalette;
+          orbColumns = Number.isInteger(settings.orbColumns) && settings.orbColumns >= 1 && settings.orbColumns <= 8
+            ? settings.orbColumns : 4;
+          els.widgetOrbColumns.value = String(orbColumns);
           changed = updateWidgetDensity() || changed;
           els.widget.dataset.palette = widgetPalette;
           els.widgetCompact.textContent = widgetCompact ? '展开' : '精简';
@@ -2801,6 +2897,18 @@
           }
         });
 
+        els.widgetOrbColumns.addEventListener('change', async function () {
+          els.widgetOrbColumns.disabled = true;
+          try {
+            await saveWidgetSettings({ orbColumns: Number(els.widgetOrbColumns.value) });
+          } catch {
+            els.widgetOrbColumns.value = String(orbColumns);
+            els.widgetFoot.textContent = '每行圆环数未保存，请再试一次。';
+          } finally {
+            els.widgetOrbColumns.disabled = false;
+          }
+        });
+
         els.widgetCompact.addEventListener('click', async function () {
           els.widgetCompact.disabled = true;
           try {
@@ -2818,17 +2926,21 @@
           els.widgetDock.disabled = true;
           els.widgetOrbs.inert = true;
           try {
+            await dockLayoutWrite;
             await refreshNativePosition();
             var area = widgetWorkArea();
             if (!area || !windowPos) throw new Error('window_position_unavailable');
-            var bounds = restoring ? fitWidgetToWorkArea(widgetSizes[widgetLayout()], windowPos, area) : dockBounds(area);
-            if (restoring) await updateOrbClip(0);
+            var layout = dockOrbLayout(area);
+            var bounds = restoring
+              ? fitWidgetToWorkArea(widgetSizes[widgetLayout()], windowPos, area)
+              : fitWidgetToWorkArea({ width: layout.width, height: layout.height }, { x: area.right, y: area.bottom }, area);
+            if (restoring) await updateOrbClip();
             await applyWindowSize(bounds, function () {
               setDockMinimized(!restoring);
+              dockPositionInitialized = !restoring;
               updateWidgetDensity();
               renderVisibleProviders();
             });
-            if (!restoring) await updateOrbClip(els.widgetOrbs.childElementCount);
             await saveWidgetSettings({ dockMinimized: dockMinimized }).catch(function () {
               els.widgetFoot.textContent = '窗口停靠状态未保存。';
             });
@@ -2837,6 +2949,7 @@
           } finally {
             els.widgetDock.disabled = false;
             els.widgetOrbs.inert = false;
+            syncDockLayout();
           }
         }
 
@@ -2848,7 +2961,11 @@
           if (!fromDrag) void toggleDockWindow();
         });
         window.addEventListener('resize', function () {
-          if (mode === 'window' && updateWidgetDensity() && providers) renderWidget(providers);
+          if (mode !== 'window') return;
+          if (dockMinimized) {
+            orbClipKey = undefined;
+            syncDockLayout();
+          } else if (updateWidgetDensity() && providers) renderWidget(providers);
         });
 
         els.refresh.addEventListener('click', function () {

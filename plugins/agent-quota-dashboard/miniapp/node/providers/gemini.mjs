@@ -37,7 +37,7 @@ export function geminiWindows(value, now = Date.now()) {
   });
 }
 
-export async function readGemini() {
+export async function readGemini(signal) {
   const provider = providerShell('gemini', 'Gemini', 'Google Antigravity CLI');
   const spec = findAntigravity();
   if (!spec) {
@@ -45,7 +45,7 @@ export async function readGemini() {
     provider.note = '安装并登录 Google Antigravity CLI 后可同步 Gemini 额度。';
     return provider;
   }
-  const result = await runCapture(spec, ['usage', '--json'], 7_000);
+  const result = await runCapture(spec, ['usage', '--json'], signal);
   if (result.code === 0) {
     try {
       provider.windows = geminiWindows(JSON.parse(result.stdout.trim()));
@@ -57,7 +57,9 @@ export async function readGemini() {
       // Older CLI versions may not produce structured data.
     }
   }
-  provider.status = /sign.in|log.in|authenticat/i.test(result.stdout + result.stderr) ? 'signed-out' : 'auth-only';
+  const loginRequired = /\b(?:not (?:signed|logged) in|unauthenticated|(?:sign[ -]?in|log[ -]?in|authentication) (?:is )?required|(?:please|must) (?:sign|log)[ -]in)\b/i;
+  if (loginRequired.test(result.stdout + result.stderr)) provider.status = 'signed-out';
+  else if (result.code === 0) provider.status = 'auth-only';
   provider.note = '未读到 Gemini 订阅额度，请用 Antigravity CLI 1.5.22 或更新版本登录个人 Google 账号。';
   return provider;
 }

@@ -2,24 +2,179 @@ import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 
 import * as registry from '../miniapp/node/providers/index.mjs';
 
 const fast = { id: 'fast', name: 'Fast', async read() { return { id: 'fast', status: 'ok', windows: [{ remainingPercent: 42 }] }; } };
 
+test('desktop appearance saves the number of quota rings per row and preserves existing preferences', async (t) => {
+  const { writeFile, readFile } = await import('node:fs/promises');
+  const { createWidgetSettings } = await import('../miniapp/node/widget-settings.mjs');
+  const dataDir = await mkdtemp(join(tmpdir(), 'quota-orb-preferences-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const file = join(dataDir, 'widget-settings.json');
+  await writeFile(file, JSON.stringify({ theme: 'light', opacity: 91, compact: true }));
+  const settings = createWidgetSettings({ dataDir });
+  const server = createServer((request, response) => { void settings.handle(request, response); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await settings.dispose();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const url = 'http://127.0.0.1:' + server.address().port + '/api/widget-settings';
+  const read = async () => (await fetch(url)).json();
+  const save = (orbColumns) => fetch(url, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ orbColumns }),
+  });
+  assert.equal((await read()).orbColumns, 4);
+  const saved = await save(2);
+  assert.equal(saved.status, 200);
+  const next = await saved.json();
+  assert.deepEqual(
+    { orbColumns: next.orbColumns, theme: next.theme, opacity: next.opacity, compact: next.compact },
+    { orbColumns: 2, theme: 'light', opacity: 91, compact: true },
+  );
+  for (const invalid of [0, 9, 1.5, '2']) assert.equal((await save(invalid)).status, 400);
+  assert.equal((await read()).orbColumns, 2);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).orbColumns, 2);
+});
+
 test('a slow client times out independently and the fast client keeps its result', async () => {
   assert.equal(typeof registry.createProviderReader, 'function');
-  let attempts = 0;
-  const slow = { id: 'slow', name: 'Slow', read() { attempts++; return new Promise(() => {}); } };
+  assert.equal(registry.PROVIDER_TIMEOUT_MS, 6_000);
+  const signals = [];
+  const slow = { id: 'slow', name: 'Slow', read(signal) {
+    assert.equal(signals.every((previous) => previous.aborted), true);
+    signals.push(signal);
+    return new Promise(() => {});
+  } };
   const read = registry.createProviderReader({ entries: [slow, fast], timeoutMs: 25 });
   const start = Date.now();
   const snapshot = await read();
   assert.ok(Date.now() - start < 1500);
   assert.deepEqual(snapshot.providers.map(({ id, status }) => [id, status]), [['slow', 'error'], ['fast', 'ok']]);
   assert.equal(snapshot.providers[1].windows[0].remainingPercent, 42);
-  assert.equal(attempts, 1);
+  assert.equal(signals.length, 2);
+  assert.equal(signals.every((signal) => signal.aborted), true);
+});
+
+test('a failed quota read retries once and a signed-out provider does not retry', async () => {
+  let transientCalls = 0;
+  let signedOutCalls = 0;
+  const read = registry.createProviderReader({
+    entries: [
+      { id: 'transient', name: 'Transient', async read() {
+        if (++transientCalls === 1) throw new Error('transient failure');
+        return { status: 'ok', windows: [{ remainingPercent: 62 }] };
+      } },
+      { id: 'signed-out', name: 'Signed out', async read() {
+        signedOutCalls++;
+        return { status: 'signed-out', windows: [] };
+      } },
+    ],
+  });
+  const { providers } = await read();
+  assert.equal(transientCalls, 2);
+  assert.equal(signedOutCalls, 1);
+  assert.equal(providers[0].windows[0].remainingPercent, 62);
+  assert.equal(providers[1].status, 'signed-out');
+});
+
+test('the MiniMax card and detail view share one retry and skip it on permanent failures', async (t) => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const { readPlanQuota, readQuotaSnapshot } = await import('../miniapp/node/quota-core.mjs');
+  const dataDir = await mkdtemp(join(tmpdir(), 'quota-minimax-test-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  await mkdir(join(dataDir, 'auth'));
+  await writeFile(join(dataDir, 'auth', 'auth.json'), JSON.stringify({ records: { fixture: { accessToken: 'synthetic' } } }));
+  const signals = [];
+  let cancelled = 0;
+  const fetch = t.mock.method(globalThis, 'fetch', async (_url, { signal }) => {
+    signals.push(signal);
+    if (signals.length === 1) {
+      return new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 503 });
+    }
+    if (signals.length === 2) return Response.json({ op_group_id: 'fixture' });
+    if (signals.length === 3) return Response.json({ model_remains: [] });
+    return new Response(null, { status: signals.length === 4 ? 401 : 404 });
+  });
+  const card = readPlanQuota(dataDir);
+  const detail = readQuotaSnapshot({ dataDir });
+  const [cardResult, detailResult] = await Promise.all([card, detail]);
+  assert.equal(cardResult.status, 'available');
+  assert.deepEqual(detailResult.plan, cardResult);
+  assert.equal(fetch.mock.callCount(), 3);
+  assert.equal(cancelled, 1);
+  assert.notEqual(signals[0], signals[1]);
+  assert.equal(signals[1], signals[2]);
+
+  assert.equal((await readPlanQuota(dataDir)).reason, 'account-unavailable');
+  assert.equal(fetch.mock.callCount(), 4);
+  const unavailable = await readPlanQuota(dataDir);
+  assert.equal(unavailable.reason, 'quota-request-unavailable');
+  assert.equal(fetch.mock.callCount(), 5);
+  assert.ok(!Object.hasOwn(unavailable, 'retryable'));
+});
+
+test('OpenCode and OpenDesign do not wait for a rejected login response body', async (t) => {
+  const { readOpenCode } = await import('../miniapp/node/providers/opencode.mjs');
+  const { readOpenDesign } = await import('../miniapp/node/providers/opendesign.mjs');
+  const keys = ['OPENCODE_API_KEY', 'OPEN_DESIGN_CONTROL_KEY'];
+  const previous = keys.map((key) => process.env[key]);
+  keys.forEach((key) => { process.env[key] = 'synthetic'; });
+  t.after(() => keys.forEach((key, i) => {
+    if (previous[i] === undefined) delete process.env[key];
+    else process.env[key] = previous[i];
+  }));
+  let cancelled = 0;
+  const mock = t.mock.method(globalThis, 'fetch', async () => (
+    new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 401 })
+  ));
+  const read = registry.createProviderReader({
+    entries: [
+      { id: 'opencode', name: 'OpenCode', read: readOpenCode },
+      { id: 'open-design', name: 'OpenDesign', read: readOpenDesign },
+    ],
+    timeoutMs: 35,
+  });
+  assert.deepEqual((await read()).providers.map(({ status }) => status), ['signed-out', 'signed-out']);
+  assert.equal(mock.mock.callCount(), 2);
+  assert.equal(cancelled, 2);
+});
+
+test('the quota reader skips permanent HTTP and field errors but retries service failures', async (t) => {
+  const { readOpenDesign } = await import('../miniapp/node/providers/opendesign.mjs');
+  const key = 'OPEN_DESIGN_CONTROL_KEY';
+  const previous = process.env[key];
+  process.env[key] = 'synthetic';
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const calls = {};
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const host = new URL(url).hostname;
+    calls[host] = (calls[host] ?? 0) + 1;
+    if (host === 'amr-api.open-design.ai') return new Response(null, { status: 404 });
+    if (host === 'transient.test' && calls[host] === 1) return new Response(null, { status: 503 });
+    return Response.json(host === 'transient.test' ? { remaining: 67 } : {});
+  });
+  const read = registry.createProviderReader({
+    entries: [{ id: 'open-design', name: 'OpenDesign', read: readOpenDesign }],
+    readSettings: async () => ({
+      builtins: [],
+      custom: ['missing-field', 'transient'].map((id) => ({
+        id, name: id, url: `https://${id}.test/quota`, valuePath: 'remaining', valueType: 'remaining',
+      })),
+    }),
+  });
+  const { providers } = await read();
+  assert.deepEqual(providers.map(({ status }) => status), ['error', 'error', 'ok']);
+  assert.equal(providers[2].windows[0].remainingPercent, 67);
+  assert.deepEqual(calls, { 'amr-api.open-design.ai': 1, 'missing-field.test': 1, 'transient.test': 2 });
+  assert.ok(providers.every((provider) => !Object.hasOwn(provider, 'retryable')));
 });
 
 test('provider settings persist, skip disabled providers and refresh a running reader', async (t) => {
@@ -224,16 +379,21 @@ test('saved order can move or remove MiniMax and mixes built-in and custom provi
   assert.deepEqual((await read()).providers.map(({ id }) => id), ['another', 'custom-example', 'fast']);
 });
 
-test('a refresh keeps existing results in place until each provider actually returns', async () => {
+test('a refresh keeps existing results in place until the provider and its retry finish', { timeout: 1000 }, async () => {
   let resolveFast;
-  let failSlow;
+  const slowFailures = [];
+  let started;
+  const retryStarted = new Promise((resolve) => { started = resolve; });
   let rounds = 0;
   const read = registry.createProviderReader({ entries: [
     {
       id: 'slow', name: 'Slow',
       read: () => rounds === 0
         ? { status: 'ok', windows: [{ remainingPercent: 73 }] }
-        : new Promise((resolve, reject) => { failSlow = reject; }),
+        : new Promise((_resolve, reject) => {
+          slowFailures.push(reject);
+          if (slowFailures.length === 2) started();
+        }),
     },
     {
       id: 'fast', name: 'Fast',
@@ -251,9 +411,12 @@ test('a refresh keeps existing results in place until each provider actually ret
     resolveFast({ status: 'ok', windows: [{ remainingPercent: 32 }] });
     assert.deepEqual(summarize(await read({ partial: true, after: initial.revision })),
       [['slow', 'ok', 73], ['fast', 'ok', 32]]);
+    slowFailures[0](new Error('fixture'));
+    await retryStarted;
+    assert.deepEqual(summarize(await read({ partial: true })), [['slow', 'ok', 73], ['fast', 'ok', 32]]);
   } finally {
     resolveFast?.({ status: 'ok', windows: [{ remainingPercent: 32 }] });
-    failSlow(new Error('fixture'));
+    slowFailures.at(-1)?.(new Error('fixture'));
   }
   assert.deepEqual(summarize(await read()), [['slow', 'error', undefined], ['fast', 'ok', 32]]);
 });
@@ -360,4 +523,39 @@ test('Kimi device login opens the official link and polls using the local servic
   assert.deepEqual(opened, ['https://auth.kimi.com/device?code=fixture']);
   assert.match(result.message, /Kimi/);
   await result.done;
+});
+
+test('Kimi skips permanent service errors but retries a rate limit once', async (t) => {
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  const { readKimi } = await import('../miniapp/node/providers/kimi.mjs');
+  const dir = await mkdtemp(join(tmpdir(), 'quota-kimi-usage-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'node_modules', '@moonshot-ai', 'kimi-code', 'bin');
+  await mkdir(bin, { recursive: true });
+  await writeFile(join(bin, 'kimi.js'), `
+    console.log(JSON.stringify({ origin: 'http://127.0.0.1:32100', token: 'fixture' }));
+    setInterval(() => {}, 1000);
+  `);
+  const path = process.env.PATH;
+  const override = process.env.MINIMAX_AGENT_CLI_KIMI;
+  process.env.PATH = [dir, path].filter(Boolean).join(delimiter);
+  delete process.env.MINIMAX_AGENT_CLI_KIMI;
+  t.after(() => {
+    if (path === undefined) delete process.env.PATH;
+    else process.env.PATH = path;
+    if (override !== undefined) process.env.MINIMAX_AGENT_CLI_KIMI = override;
+  });
+  let status = 404;
+  const request = t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(url, 'http://127.0.0.1:32100/api/v1/oauth/usage');
+    return new Response(null, { status });
+  });
+  const read = registry.createProviderReader({ entries: [{ id: 'kimi', name: 'Kimi', read: readKimi }] });
+  const unavailable = (await read()).providers[0];
+  assert.equal(unavailable.status, 'error');
+  assert.equal(request.mock.callCount(), 1);
+  assert.match(unavailable.note, /404/);
+  status = 429;
+  assert.equal((await read({ refresh: true })).providers[0].status, 'error');
+  assert.equal(request.mock.callCount(), 3);
 });

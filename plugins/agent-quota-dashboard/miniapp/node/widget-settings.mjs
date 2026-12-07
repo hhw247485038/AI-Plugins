@@ -9,6 +9,12 @@ const CLIP = '/api/widget-settings/clip';
 const MOVE = '/api/widget-settings/move';
 const defaultOpacities = { dark: 82, light: 100 };
 const defaultSizes = { expanded: { width: 480, height: 400 }, compact: { width: 360, height: 272 } };
+const defaultOrbColumns = 4;
+const maxOrbs = 24;
+
+function inRange(value, min, max) {
+  return Number.isInteger(value) && value >= min && value <= max;
+}
 
 function validSize(value) {
   return Number.isInteger(value?.width) && value.width >= 320 && value.width <= 720 &&
@@ -20,6 +26,7 @@ const validators = {
   theme: (value) => value === 'light' || value === 'dark',
   compact: (value) => typeof value === 'boolean',
   dockMinimized: (value) => typeof value === 'boolean',
+  orbColumns: (value) => inRange(value, 1, 8),
   size: (value) => validSize(value) && Object.hasOwn(defaultSizes, value.layout),
 };
 
@@ -54,6 +61,7 @@ async function readSettings(file) {
     theme,
     compact: values?.compact === true,
     dockMinimized: values?.dockMinimized === true,
+    orbColumns: validators.orbColumns(values?.orbColumns) ? values.orbColumns : defaultOrbColumns,
     opacities,
     sizes,
   };
@@ -185,6 +193,7 @@ export function createWidgetSettings({ dataDir, pluginRoot }) {
         opacity,
         compact: patch.compact ?? current.compact,
         dockMinimized: patch.dockMinimized ?? current.dockMinimized,
+        orbColumns: patch.orbColumns ?? current.orbColumns,
         opacities: { ...current.opacities, [theme]: opacity },
         sizes,
       };
@@ -231,12 +240,16 @@ export function createWidgetSettings({ dataDir, pluginRoot }) {
             json(response, 200, { started: started === true });
             return;
           }
-          const count = input.value?.count;
-          if (!Number.isInteger(count) || count < 0 || count > 4) {
-            json(response, 400, { error: 'invalid_badge_count' });
+          const { count, columns, diameter, width, height } = input.value ?? {};
+          const validLayout = inRange(count, 1, maxOrbs) && validators.orbColumns(columns) &&
+            columns <= count && inRange(diameter, 1, 40) &&
+            width === Math.max(200, 12 + columns * (diameter + 4)) &&
+            height === Math.max(200, 12 + Math.ceil(count / columns) * (diameter + 4));
+          if (count !== 0 && !validLayout) {
+            json(response, 400, { error: 'invalid_badge_layout' });
             return;
           }
-          await clipper?.send(String(count));
+          await clipper?.send(count === 0 ? 'clear' : `clip ${count} ${columns} ${diameter} ${width} ${height}`);
           json(response, 200, { clipped: !!clipper && count > 0 });
           return;
         }

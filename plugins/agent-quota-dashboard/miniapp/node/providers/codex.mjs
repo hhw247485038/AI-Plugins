@@ -2,8 +2,6 @@
 
 import { codexQuery, findCli, providerShell } from '../provider-cli.mjs';
 
-const TIMEOUT_MS = 6_000;
-
 /** One window of a Codex rate limit bucket, read from the account's own numbers. */
 function windowFrom(raw, id, label) {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -31,7 +29,7 @@ function windowFrom(raw, id, label) {
   };
 }
 
-export async function readCodex() {
+export async function readCodex(signal) {
   const provider = providerShell('codex', 'Codex', 'codex app-server · account/rateLimits/read');
 
   const spec = findCli('codex', '@openai/codex');
@@ -41,7 +39,7 @@ export async function readCodex() {
     return provider;
   }
 
-  const answer = await codexQuery(spec, ['account/read', 'account/rateLimits/read'], TIMEOUT_MS);
+  const answer = await codexQuery(spec, ['account/read', 'account/rateLimits/read'], signal);
   if (!answer.ok) {
     provider.status = 'error';
     provider.note = answer.error === 'codex-timeout'

@@ -13,6 +13,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isRetryableQuotaHttpStatus, readQuotaWithRetry } from './quota-request.mjs';
 
 const DAY_MS = 86_400_000;
 const MATRIX_ORIGIN = 'https://agent.minimax.cn';
@@ -295,7 +296,7 @@ export function readAgentUsage(dataDir = runtimeDataDir(), days = 30) {
   }
 }
 
-async function matrixPost(token, path, payload) {
+async function matrixPost(token, path, payload, signal) {
   const now = Date.now();
   const second = Math.floor(now / 1000);
   const url = new URL(path, MATRIX_ORIGIN);
@@ -314,13 +315,12 @@ async function matrixPost(token, path, payload) {
       'x-signature': md5(`${second}I*7Cf%WZ#S&%1RlZJ&C2${body}`),
     },
     body,
-    signal: AbortSignal.timeout(5000),
+    signal,
   });
-  if (!response.ok) throw new Error(`matrix-http-${response.status}`);
-  return response.json();
+  return planResponse(response, 'matrix');
 }
 
-async function openPlatformGet(token, groupId) {
+async function openPlatformGet(token, groupId, signal) {
   const url = new URL('/v1/api/openplatform/coding_plan/remains', OPEN_PLATFORM_ORIGIN);
   url.searchParams.set('business', 'Agent');
   url.searchParams.set('device_platform', 'desktop');
@@ -331,9 +331,16 @@ async function openPlatformGet(token, groupId) {
       Authorization: `Bearer ${token}`,
       'X-Group-Id': groupId,
     },
-    signal: AbortSignal.timeout(5000),
+    signal,
   });
-  if (!response.ok) throw new Error(`openplatform-http-${response.status}`);
+  return planResponse(response, 'openplatform');
+}
+
+function planResponse(response, service) {
+  if (!response.ok) {
+    void response.body?.cancel().catch(() => {});
+    throw Object.assign(new Error(`${service}-http-${response.status}`), { status: response.status });
+  }
   return response.json();
 }
 
@@ -343,12 +350,21 @@ const pendingPlanReads = new Map();
 export function readPlanQuota(dataDir = runtimeDataDir()) {
   const pending = pendingPlanReads.get(dataDir);
   if (pending) return pending;
-  const reading = fetchPlanQuota(dataDir).finally(() => pendingPlanReads.delete(dataDir));
+  const reading = readQuotaWithRetry((signal) => fetchPlanQuota(dataDir, signal), {
+    shouldRetry: (plan) => plan.reason === 'quota-request-unavailable' && plan.retryable !== false,
+    onFailure: (timedOut) => ({
+      status: 'unavailable',
+      reason: 'quota-request-unavailable',
+      detail: timedOut ? '读取额度超时' : '额度暂时不可用',
+      models: [],
+    }),
+  }).then(({ retryable: _retryable, ...plan }) => plan)
+    .finally(() => pendingPlanReads.delete(dataDir));
   pendingPlanReads.set(dataDir, reading);
   return reading;
 }
 
-async function fetchPlanQuota(dataDir) {
+async function fetchPlanQuota(dataDir, signal) {
   const token = readAccessToken(dataDir);
   if (!token) {
     return { status: 'unavailable', reason: 'account-unavailable', models: [] };
@@ -357,13 +373,13 @@ async function fetchPlanQuota(dataDir) {
   try {
     const membership = await matrixPost(token, '/matrix/api/v1/commerce/get_membership_info', {
       workspace_id: 0,
-    });
+    }, signal);
     const groupId = textOf(membership?.op_group_id) ?? textOf(membership?.data?.op_group_id);
     if (!groupId) {
       return { status: 'unavailable', reason: 'subscription-unavailable', models: [] };
     }
 
-    const body = await openPlatformGet(token, groupId);
+    const body = await openPlatformGet(token, groupId, signal);
     const data = recordOf(body?.data) ?? body;
     const items = Array.isArray(data?.model_remains) ? data.model_remains : [];
     const models = items.map(projectModelQuota).filter((item) => item !== undefined);
@@ -378,7 +394,8 @@ async function fetchPlanQuota(dataDir) {
   } catch (error) {
     return {
       status: 'unavailable',
-      reason: 'quota-request-unavailable',
+      reason: [401, 403].includes(error?.status) ? 'account-unavailable' : 'quota-request-unavailable',
+      retryable: isRetryableQuotaHttpStatus(error?.status ?? 0),
       detail: error instanceof Error ? error.message : String(error),
       models: [],
     };

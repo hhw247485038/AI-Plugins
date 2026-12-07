@@ -25,7 +25,7 @@ export function claudeWindows(rates, now = Date.now()) {
   });
 }
 
-export async function readClaudeCode() {
+export async function readClaudeCode(signal) {
   const provider = providerShell('claude-code', 'Claude Code', 'Claude Code 状态栏');
   const spec = findClaude();
   if (!spec) {
@@ -34,10 +34,10 @@ export async function readClaudeCode() {
     return provider;
   }
 
-  const result = await runCapture(spec, ['auth', 'status', '--json'], 6000);
+  const result = await runCapture(spec, ['auth', 'status', '--json'], signal);
   let info;
   try { info = JSON.parse(result.stdout.trim()); } catch {}
-  if (!info) {
+  if (typeof info?.loggedIn !== 'boolean') {
     provider.note = '读取 Claude Code 登录状态失败。';
     return provider;
   }
