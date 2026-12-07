@@ -430,6 +430,117 @@
         overflow-x: auto;
       }
 
+      .dashboard-nav {
+        display: flex;
+        gap: 4px;
+        padding-bottom: 10px;
+        margin-bottom: 16px;
+        border-bottom: 1px solid var(--mcode-border);
+      }
+
+      .dashboard-nav button {
+        background: transparent;
+        border-color: transparent;
+        color: var(--mcode-text-muted);
+      }
+
+      .dashboard-nav button[aria-pressed='true'] {
+        background: var(--mcode-bg-secondary);
+        color: var(--mcode-text);
+        font-weight: 600;
+      }
+
+      .call-filters,
+      .call-custom-range,
+      .call-pagination {
+        display: flex;
+        align-items: flex-end;
+        flex-wrap: wrap;
+        gap: 8px 12px;
+      }
+
+      .call-filters {
+        margin-bottom: 16px;
+      }
+
+      .call-filters label {
+        display: grid;
+        gap: 4px;
+        flex: 0 1 auto;
+        min-width: 0;
+        color: var(--mcode-text-muted);
+        font-size: 12px;
+      }
+
+      .call-filters select,
+      .call-filters input {
+        min-width: 0;
+        max-width: 235px;
+        height: 34px;
+        padding: 0 8px;
+        border: 1px solid var(--mcode-border);
+        border-radius: 7px;
+        background: var(--mcode-surface);
+        color: var(--mcode-text);
+        font: inherit;
+        font-size: 13px;
+      }
+
+      .call-filters select:focus-visible,
+      .call-filters input:focus-visible,
+      .call-table-scroll:focus-visible {
+        outline: 2px solid var(--mcode-accent);
+        outline-offset: 2px;
+      }
+
+      .call-table-scroll {
+        overflow: auto;
+        max-height: min(64vh, 560px);
+      }
+
+      .call-table {
+        min-width: 800px;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .call-table th {
+        position: sticky;
+        top: 0;
+        background: var(--mcode-surface);
+        white-space: nowrap;
+      }
+
+      .call-table td {
+        white-space: nowrap;
+      }
+
+      .call-title {
+        display: block;
+        overflow: hidden;
+        max-width: 175px;
+        text-overflow: ellipsis;
+      }
+
+      .call-pagination {
+        justify-content: flex-end;
+        align-items: center;
+        margin-top: 12px;
+        font-size: 12px;
+        color: var(--mcode-text-muted);
+      }
+
+      .call-pagination button {
+        height: 30px;
+        padding-inline: 10px;
+      }
+
+      .call-pagination button:disabled {
+        opacity: .48;
+        cursor: default;
+      }
+
+
       /* Floating widget: the page is popped out into its own always-on-top window. */
       html[data-mode='window'] body {
         background: transparent;
@@ -1151,6 +1262,13 @@
         </div>
       </header>
 
+      <nav class="dashboard-nav" aria-label="看板页面">
+        <button id="show-overview" type="button" aria-controls="overview-page" aria-pressed="true">额度概览</button>
+        <button id="show-calls" type="button" aria-controls="calls-page" aria-pressed="false">调用明细</button>
+      </nav>
+
+      <div id="overview-page">
+
       <section aria-labelledby="clients-heading">
         <div class="panel">
           <div class="panel-head">
@@ -1224,6 +1342,53 @@
           <div id="trend-body" class="state" role="status">加载中…</div>
         </div>
       </section>
+      </div>
+
+      <section class="panel" id="calls-page" aria-label="调用明细" hidden>
+        <div class="call-filters" role="group" aria-label="筛选调用">
+          <label>时间
+            <select id="call-range">
+              <option value="1">最近 1 小时</option>
+              <option value="24" selected>最近 24 小时</option>
+              <option value="168">最近 7 天</option>
+              <option value="720">最近 30 天</option>
+              <option value="custom">自定义时间</option>
+            </select>
+          </label>
+          <div class="call-custom-range" id="call-custom-range" hidden>
+            <label>开始 <input id="call-from" type="datetime-local"></label>
+            <label>结束 <input id="call-to" type="datetime-local"></label>
+          </div>
+          <label>会话
+            <select id="call-session"><option value="">全部会话</option></select>
+          </label>
+          <label>模型
+            <select id="call-model"><option value="">全部模型</option></select>
+          </label>
+        </div>
+
+        <p id="call-status" class="kpi-note" role="status">正在读取本机调用记录…</p>
+        <div id="call-table-scroll" class="call-table-scroll" role="region" aria-label="LLM 调用记录表" tabindex="0" hidden>
+          <table class="call-table">
+            <thead><tr>
+              <th scope="col">时间</th>
+              <th scope="col">会话</th>
+              <th scope="col">模型</th>
+              <th scope="col" class="num" title="本次输入包含缓存命中的 Token">输入上下文 / 上限</th>
+              <th scope="col" class="num">缓存命中</th>
+              <th scope="col" class="num">输出 Token</th>
+              <th scope="col" class="num">耗时</th>
+            </tr></thead>
+            <tbody id="call-rows"></tbody>
+          </table>
+        </div>
+        <div id="call-pagination" class="call-pagination" aria-label="调用明细分页" hidden>
+          <span id="call-page-number"></span>
+          <button id="call-previous" type="button">上一页</button>
+          <button id="call-next" type="button">下一页</button>
+        </div>
+      </section>
+
     </div>
 
     <div class="widget" id="widget" hidden>
@@ -1276,6 +1441,23 @@
         var REFRESH_INTERVAL_MS = 60000;
 
         var els = {
+          overviewPage: document.getElementById('overview-page'),
+          callsPage: document.getElementById('calls-page'),
+          showOverview: document.getElementById('show-overview'),
+          showCalls: document.getElementById('show-calls'),
+          callRange: document.getElementById('call-range'),
+          callCustomRange: document.getElementById('call-custom-range'),
+          callFrom: document.getElementById('call-from'),
+          callTo: document.getElementById('call-to'),
+          callSession: document.getElementById('call-session'),
+          callModel: document.getElementById('call-model'),
+          callStatus: document.getElementById('call-status'),
+          callTable: document.getElementById('call-table-scroll'),
+          callRows: document.getElementById('call-rows'),
+          callPagination: document.getElementById('call-pagination'),
+          callPageNumber: document.getElementById('call-page-number'),
+          callPrevious: document.getElementById('call-previous'),
+          callNext: document.getElementById('call-next'),
           panel: document.getElementById('panel'),
           widget: document.getElementById('widget'),
           widgetBody: document.getElementById('widget-body'),
@@ -1316,6 +1498,13 @@
         var windowHandle =
           window.mcode && window.mcode.miniapp ? window.mcode.miniapp.window : undefined;
         var mode = 'panel';
+        var showingCalls = false;
+        var callRequest;
+        var callRange;
+        var callCursors = [null];
+        var callPageIndex = 0;
+        var nextCallCursor = null;
+        var refreshCallOptions = true;
         var providers = null;
         var providerRequest;
         var panelQuota;
@@ -2380,10 +2569,187 @@
               }),
             ]);
           } finally {
-            els.refresh.disabled = false;
-            els.refresh.textContent = '刷新';
+            if (!showingCalls) {
+              els.refresh.disabled = false;
+              els.refresh.textContent = '刷新';
+            }
           }
         }
+
+        function setCallsPage(active) {
+          if (active === showingCalls) return;
+          showingCalls = active;
+          if (callRequest) callRequest.abort();
+          els.showOverview.setAttribute('aria-pressed', String(!active));
+          els.showCalls.setAttribute('aria-pressed', String(active));
+          els.overviewPage.hidden = active;
+          els.callsPage.hidden = !active;
+          els.subtitle.hidden = active;
+          els.refresh.disabled = false;
+          els.refresh.textContent = '刷新';
+          if (active) void resetCallPage(true);
+          else void load();
+        }
+
+        function datetimeInputValue(timestamp) {
+          var date = new Date(timestamp);
+          return new Date(timestamp - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+        }
+
+        function selectedCallRange() {
+          var hours = Number(els.callRange.value);
+          if (Number.isFinite(hours)) {
+            var to = Date.now() + 1;
+            return { from: to - hours * 3_600_000, to: to };
+          }
+          var from = new Date(els.callFrom.value).getTime();
+          var end = new Date(els.callTo.value).getTime();
+          return Number.isFinite(from) && Number.isFinite(end) && from < end
+            ? { from: from, to: end } : null;
+        }
+
+        function resetCallPage(updateRange, retainRows) {
+          if (callRequest) callRequest.abort();
+          if (updateRange || !callRange) {
+            callRange = selectedCallRange();
+            refreshCallOptions = true;
+          }
+          callPageIndex = 0;
+          callCursors = [null];
+          nextCallCursor = null;
+          if (!retainRows || !callRange) {
+            els.callRows.replaceChildren();
+            els.callTable.hidden = true;
+            els.callPagination.hidden = true;
+          }
+          if (!callRange) {
+            els.refresh.disabled = false;
+            els.refresh.textContent = '刷新';
+            els.callStatus.textContent = '请选择有效的开始和结束时间。';
+            return;
+          }
+          return readCallPage(0);
+        }
+
+        function callOption(text, value) {
+          var option = element('option', null, text);
+          option.value = value;
+          return option;
+        }
+
+        function fillCallFilter(select, placeholder, options) {
+          var current = select.value;
+          var label = select.selectedOptions[0]?.textContent;
+          var values = options.map(function (option) { return callOption(option.label, option.value); });
+          select.replaceChildren(callOption(placeholder, ''), ...values);
+          if (current && !options.some(function (option) { return option.value === current; })) {
+            select.appendChild(callOption(label || current, current));
+          }
+          select.value = current;
+        }
+
+        function callSessionOptions(sessions) {
+          var titleCounts = new Map();
+          sessions.forEach(function (session) {
+            if (session.title) titleCounts.set(session.title, (titleCounts.get(session.title) || 0) + 1);
+          });
+          return sessions.map(function (session) {
+            var label = session.title || '未命名会话';
+            if (!session.title || titleCounts.get(session.title) > 1) label += ' · ' + session.id.slice(-8);
+            return { value: session.id, label: label };
+          });
+        }
+
+        function callCount(number) {
+          return number === null ? '—' : formatNumber(number);
+        }
+
+        function renderCallPage(payload) {
+          var rows = payload.rows.map(function (call) {
+            var row = element('tr');
+            var date = new Date(call.time);
+            var time = element('time', null, date.toLocaleString('zh-CN', {
+              month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+            }));
+            time.dateTime = date.toISOString();
+            time.title = date.toLocaleString('zh-CN', { hour12: false });
+            row.appendChild(element('td')).appendChild(time);
+            [call.session.title || '未命名会话', call.model || '未记录'].forEach(function (label, index) {
+              var text = element('span', 'call-title', label);
+              text.title = index === 0 ? label + '\n' + call.session.id : label;
+              row.appendChild(element('td')).appendChild(text);
+            });
+
+            var input = callCount(call.inputContextTokens);
+            var context = callCount(call.contextWindowTokens);
+            var cache = callCount(call.cacheReadTokens);
+            if (call.cacheReadTokens !== null && call.inputContextTokens > 0 &&
+                call.cacheReadTokens <= call.inputContextTokens) {
+              cache += ' · ' + (100 * call.cacheReadTokens / call.inputContextTokens).toFixed(1) + '%';
+            }
+            var elapsed = call.durationMs === null ? '—' : (call.durationMs / 1000).toFixed(2) + ' 秒';
+            [input + ' / ' + context, cache, callCount(call.outputTokens), elapsed].forEach(function (value) {
+              row.appendChild(element('td', 'num', value));
+            });
+            return row;
+          });
+          els.callRows.replaceChildren(...rows);
+          els.callTable.hidden = rows.length === 0;
+          els.callTable.scrollTop = 0;
+          els.callPagination.hidden = !rows.length && callPageIndex === 0;
+          els.callPageNumber.textContent = '第 ' + (callPageIndex + 1) + ' 页';
+          els.callStatus.textContent = !payload.sourceAvailable
+            ? '未找到 MiniMax Code 的本机用量库。'
+            : rows.length
+              ? '本页 ' + rows.length + ' 条 · 来自本机 MiniMax Code 的用量记录'
+              : '所选条件下没有记录。';
+        }
+
+        async function readCallPage(index) {
+          if (!showingCalls || mode !== 'panel') return;
+          if (callRequest) callRequest.abort();
+          var request = new AbortController();
+          callRequest = request;
+          var query = new URLSearchParams(callRange);
+          if (els.callSession.value) query.set('session', els.callSession.value);
+          if (els.callModel.value) query.set('model', els.callModel.value);
+          if (callCursors[index]) query.set('before', callCursors[index]);
+          if (refreshCallOptions) query.set('options', '1');
+          els.callPrevious.disabled = true;
+          els.callNext.disabled = true;
+          els.refresh.disabled = true;
+          els.refresh.textContent = '读取中…';
+          els.callStatus.textContent = '正在读取本机调用记录…';
+          try {
+            var response = await fetch('/api/calls?' + query, { signal: request.signal, headers: { accept: 'application/json' } });
+            if (!response.ok) throw new Error('读取失败');
+            var payload = await response.json();
+            if (request.signal.aborted || request !== callRequest) return;
+            if (payload.options) {
+              fillCallFilter(els.callSession, '全部会话', callSessionOptions(payload.options.sessions));
+              fillCallFilter(els.callModel, '全部模型', payload.options.models.map(function (model) {
+                return { value: model, label: model };
+              }));
+              refreshCallOptions = false;
+            }
+            callPageIndex = index;
+            nextCallCursor = payload.nextCursor;
+            renderCallPage(payload);
+          } catch {
+            if (!request.signal.aborted) els.callStatus.textContent = '暂时无法读取本机调用记录，请刷新重试。';
+          } finally {
+            if (request === callRequest) {
+              callRequest = undefined;
+              if (showingCalls) {
+                els.callPrevious.disabled = callPageIndex === 0;
+                els.callNext.disabled = !nextCallCursor;
+                els.refresh.disabled = false;
+                els.refresh.textContent = '刷新';
+              }
+            }
+          }
+        }
+
 
         /** The floating window only needs the client quotas, so it polls on its own. */
         async function refreshVisible() {
@@ -2395,6 +2761,10 @@
             } catch {
               els.widgetFoot.textContent = '暂时无法刷新额度';
             }
+            return;
+          }
+          if (showingCalls) {
+            if (callPageIndex === 0 && !callRequest) await resetCallPage(true, true);
             return;
           }
           await load();
@@ -2566,6 +2936,7 @@
           els.widget.hidden = !floating;
           els.float.hidden = floating || !windowHandle;
           if (!floating) setAppearanceOpen(false);
+          else if (callRequest) callRequest.abort();
           if (previous !== mode) {
             dockPositionInitialized = false;
             widgetLayoutApplied = null;
@@ -2576,7 +2947,8 @@
             } else {
               orbClipKey = undefined;
               nativePositionChanged = false;
-              if (panelQuota) renderPanelQuota(panelQuota);
+              if (showingCalls) void resetCallPage(true);
+              else if (panelQuota) renderPanelQuota(panelQuota);
             }
             renderVisibleProviders();
           }
@@ -2968,8 +3340,34 @@
           } else if (updateWidgetDensity() && providers) renderWidget(providers);
         });
 
+        els.showOverview.addEventListener('click', function () { setCallsPage(false); });
+        els.showCalls.addEventListener('click', function () { setCallsPage(true); });
+        els.callRange.addEventListener('change', function () {
+          els.callCustomRange.hidden = els.callRange.value !== 'custom';
+          if (!els.callCustomRange.hidden && !els.callFrom.value) {
+            var now = Date.now();
+            els.callFrom.value = datetimeInputValue(now - 86_400_000);
+            els.callTo.value = datetimeInputValue(now + 60_000);
+          }
+          void resetCallPage(true);
+        });
+        [els.callFrom, els.callTo].forEach(function (input) {
+          input.addEventListener('change', function () { void resetCallPage(true); });
+        });
+        [els.callSession, els.callModel].forEach(function (select) {
+          select.addEventListener('change', function () { void resetCallPage(false); });
+        });
+        els.callPrevious.addEventListener('click', function () { void readCallPage(callPageIndex - 1); });
+        els.callNext.addEventListener('click', function () {
+          if (!nextCallCursor) return;
+          callCursors[callPageIndex + 1] = nextCallCursor;
+          void readCallPage(callPageIndex + 1);
+        });
+
+
         els.refresh.addEventListener('click', function () {
-          void load(true);
+          if (showingCalls) void resetCallPage(true);
+          else void load(true);
         });
 
         els.float.addEventListener('click', function () {
@@ -2981,8 +3379,8 @@
               return syncMode();
             })
             .catch(function (error) {
-              els.clientsNote.textContent =
-                '无法打开悬浮窗：' + (error && error.message ? error.message : String(error));
+              var status = showingCalls ? els.callStatus : els.clientsNote;
+              status.textContent = '无法打开悬浮窗：' + (error && error.message ? error.message : String(error));
             });
         });
 

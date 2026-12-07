@@ -65,7 +65,7 @@ export function runtimeDataDir() {
   return join(homedir(), '.minimax');
 }
 
-function sqlitePath(dataDir) {
+export function sqlitePath(dataDir) {
   return join(dataDir, 'v2', 'sqlite', 'runtime-state.sqlite');
 }
 

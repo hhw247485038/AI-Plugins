@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "miniapp-f8fea820-cada-44d7-bb35-b722688a455d",
   "displayName": "Agent 额度看板",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "在 MiniMax Code 界面内跟踪各供应商的账户额度和本机用量，并提供桌面悬浮窗。",
   "author": "hhw247485038",
   "icon": "icon.png",

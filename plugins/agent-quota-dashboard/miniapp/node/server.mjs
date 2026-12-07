@@ -9,7 +9,9 @@
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 
+import { parseCallQuery } from './call-details.mjs';
 import { createProviderActions } from './provider-actions.mjs';
 import { PROVIDERS, createProviderReader } from './provider-quota.mjs';
 import { createProviderSettings, providerSettingsPath, serveProviderSettings } from './provider-settings.mjs';
@@ -34,6 +36,7 @@ export async function start(context) {
   const settings = createProviderSettings(context.dataDir, PROVIDERS);
   const readProviders = createProviderReader({ readSettings: settings.read });
   const runProviderAction = createProviderActions(context);
+  const callDetailWorkers = new Set();
   const server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://miniapp.local');
 
@@ -45,6 +48,12 @@ export async function start(context) {
       response.end(clientEntry);
       return;
     }
+
+    if (request.method === 'GET' && url.pathname === '/api/calls') {
+      void serveCallDetails(response, url.searchParams, callDetailWorkers);
+      return;
+    }
+
 
     if (request.method === 'GET' && url.pathname === '/api/quota') {
       void serveQuota(response, settings);
@@ -88,7 +97,8 @@ export async function start(context) {
     if (disposed) return;
     disposed = true;
     context.signal.removeEventListener('abort', onAbort);
-    await Promise.all([close(server), widgetSettings.dispose()]);
+    const stopCallDetails = Array.from(callDetailWorkers, (worker) => worker.terminate());
+    await Promise.all([close(server), widgetSettings.dispose(), ...stopCallDetails]);
   };
   const onAbort = () => {
     void dispose();
@@ -98,6 +108,43 @@ export async function start(context) {
 
   return { dispose };
 }
+
+async function serveCallDetails(response, query, workers) {
+  function send(status, payload) {
+    if (response.destroyed || response.writableEnded) return;
+    response.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    });
+    response.end(JSON.stringify(payload));
+  }
+  const filters = parseCallQuery(query);
+  if (!filters) {
+    send(400, { error: 'invalid_filters' });
+    return;
+  }
+
+  try {
+    // A wider history search must not delay the other quota and window routes.
+    const worker = new Worker(new URL('./call-details-worker.mjs', import.meta.url), { workerData: filters });
+    workers.add(worker);
+    const cancel = () => { void worker.terminate().catch(() => {}); };
+    response.once('close', cancel);
+    const result = await new Promise((resolve, reject) => {
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', () => {
+        workers.delete(worker);
+        response.off('close', cancel);
+        reject(new Error('Call history worker exited before returning data'));
+      });
+    });
+    send(200, result);
+  } catch {
+    send(503, { error: 'local_usage_unavailable' });
+  }
+}
+
 
 async function serveProviderAction(request, response, run, id, action) {
   request.resume();
